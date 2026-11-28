@@ -10,6 +10,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > redistributed under the **Apache License 2.0**. Full license + NOTICE:
 > `packages/core/assets/embedder/MODEL-LICENSE`.
 
+## [2.6.1] - 2026-11-28
+
+### Fixed
+
+- **Clearing the upload queue after the cloud refuses your account no longer loads the whole queue at
+  once.** When the cloud refuses an account (HTTP 401 or 403), massu discards the queued uploads that can
+  never be delivered. It used to read every queued upload into memory first, and a queue from before the
+  queue limit could hold tens of thousands. It now reads them 500 at a time. Learned rules inside those
+  uploads are still rescued first, and an upload queued while the clear is running is kept.
+
+### Changed
+
+- **The package's development tooling now includes ESLint.** It enforces one rule, which checks that every
+  database read returning a list carries a row limit or a written reason. This changes only the
+  development dependencies listed in the published `package.json`; nothing you install changes.
+
 ## [2.6.0] - 2026-11-26
 
 ### Added

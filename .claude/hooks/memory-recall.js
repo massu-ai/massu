@@ -2225,7 +2225,6 @@ __export(memory_db_exports, {
   addSummary: () => addSummary,
   addToolCallDetail: () => addToolCallDetail,
   addUserPrompt: () => addUserPrompt,
-  allPendingSync: () => allPendingSync,
   appendIncidentToFailureClass: () => appendIncidentToFailureClass,
   armUsageCounter: () => armUsageCounter,
   assignImportance: () => assignImportance,
@@ -2233,6 +2232,7 @@ __export(memory_db_exports, {
   createSession: () => createSession,
   deduplicateFailedAttempt: () => deduplicateFailedAttempt,
   dequeuePendingSync: () => dequeuePendingSync,
+  discardAllPendingSync: () => discardAllPendingSync,
   discardPendingSync: () => discardPendingSync,
   embedMissingObservations: () => embedMissingObservations,
   endSession: () => endSession,
@@ -2255,7 +2255,6 @@ __export(memory_db_exports, {
   getRecurrenceCountForPromptHash: () => getRecurrenceCountForPromptHash,
   getSessionStats: () => getSessionStats,
   getSessionSummaries: () => getSessionSummaries,
-  getSessionTimeline: () => getSessionTimeline,
   getSessionsByTask: () => getSessionsByTask,
   getToolPatterns: () => getToolPatterns,
   incrementRetryCount: () => incrementRetryCount,
@@ -3229,23 +3228,46 @@ function enqueueSyncPayload(db, payload) {
 }
 function discardPendingSync(db, rows, why) {
   if (rows.length === 0) return 0;
+  reportDiscard(rows.length, deletePendingRows(db, rows), why);
+  return rows.length;
+}
+function deletePendingRows(db, rows) {
   const rescued = rescueLearningFromStalePayloads(db, rows);
   for (let i = 0; i < rows.length; i += 500) {
     const ids = rows.slice(i, i + 500).map((r) => r.id);
     db.prepare(`DELETE FROM pending_sync WHERE id IN (${ids.map(() => "?").join(",")})`).run(...ids);
   }
+  return rescued;
+}
+function reportDiscard(removed, rescued, why) {
+  if (removed === 0) return;
   if (rescued > 0) {
     process.stderr.write(
-      `[massu] RESCUED ${rescued} learned rule(s) from ${rows.length} discarded payload(s) \u2014 they were re-queued for delivery, NOT discarded.
+      `[massu] RESCUED ${rescued} learned rule(s) from ${removed} discarded payload(s) \u2014 they were re-queued for delivery, NOT discarded.
 `
     );
   }
-  process.stderr.write(`[massu] cloud sync: discarded ${rows.length} queued upload(s): ${why}.
+  process.stderr.write(`[massu] cloud sync: discarded ${removed} queued upload(s): ${why}.
 `);
-  return rows.length;
 }
-function allPendingSync(db) {
-  return db.prepare("SELECT id, retry_count, last_error, payload FROM pending_sync").all();
+function discardAllPendingSync(db, why, batchSize = 500) {
+  const top = db.prepare("SELECT MAX(id) AS m FROM pending_sync").get().m;
+  if (top === null) return 0;
+  const page = db.prepare(
+    "SELECT id, retry_count, last_error, payload FROM pending_sync WHERE id > ? AND id <= ? ORDER BY id LIMIT ?"
+  );
+  let after = 0;
+  let removed = 0;
+  let rescued = 0;
+  for (; ; ) {
+    const rows = page.all(after, top, batchSize);
+    if (rows.length === 0) break;
+    rescued += deletePendingRows(db, rows);
+    removed += rows.length;
+    after = rows[rows.length - 1].id;
+  }
+  reportDiscard(removed, rescued, why);
+  return removed;
 }
 function getMemoryMeta(db, key) {
   const row = db.prepare("SELECT value FROM memory_meta WHERE key = ?").get(key);
@@ -3718,18 +3740,6 @@ function getSessionSummaries(db, limit = 10) {
     ) WHERE rn = 1
     ORDER BY ${NEWEST_SUMMARY_ORDER} LIMIT ?
   `).all(limit);
-}
-function getSessionTimeline(db, sessionId) {
-  const session = db.prepare("SELECT * FROM sessions WHERE session_id = ?").get(sessionId);
-  const observations = db.prepare("SELECT * FROM observations WHERE session_id = ? ORDER BY created_at_epoch ASC").all(sessionId);
-  const summary = getLatestSummaryRow(db, sessionId);
-  const prompts = db.prepare("SELECT * FROM user_prompts WHERE session_id = ? ORDER BY prompt_number ASC").all(sessionId);
-  return {
-    session: session ?? null,
-    observations,
-    summary: summary ?? null,
-    prompts
-  };
 }
 function getFailedAttempts(db, query, limit = 20) {
   if (query) {

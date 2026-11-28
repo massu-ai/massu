@@ -130,7 +130,6 @@ export async function runEmbedSweep(
   let cursor = readCursor(db, cfg.metaTable, cursorKey);
 
   try {
-    // eslint-disable-next-line no-constant-condition
     while (true) {
       if (embedded >= limit) break;
       if (budgetMs !== undefined && Date.now() - start >= budgetMs) break;

@@ -118,7 +118,6 @@ export function recordHookFailure(
  * file/stderr channels above — which are the ones that actually have to work.
  */
 function recordHookHealthRow(record: HookFailureRecord): void {
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
   const { getMemoryDb } = require('../../memory-db.ts') as {
     getMemoryDb: () => import('better-sqlite3').Database;
   };

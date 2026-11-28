@@ -383,6 +383,7 @@ function handleCostTrend(args: Record<string, unknown>, db: Database.Database): 
 function handleCostFeature(args: Record<string, unknown>, db: Database.Database): ToolResult {
   const days = (args.days as number) ?? 30;
 
+  // eslint-disable-next-line massu/no-unbounded-sql-all -- one row per registered feature in the window
   const rows = db.prepare(`
     SELECT feature_key, SUM(estimated_cost_usd) as total_cost, SUM(tokens_used) as total_tokens, COUNT(*) as entries
     FROM feature_costs

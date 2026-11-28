@@ -797,100 +797,10 @@ fi
 rm -f /tmp/massu-check24-out.log
 
 # -------------------------------------------------------
-# Check 25: SQL .all() must carry LIMIT (plan-stage-d-medium-sweep P-DG-001)
-# -------------------------------------------------------
-# Grep-level safety net mirroring the ESLint rule `massu/no-unbounded-sql-all`.
-# The ESLint rule walks the AST and is the authoritative gate when running
-# `npx eslint`. This scanner check is a CI tripwire that runs even when
-# ESLint is not invoked (e.g., during a pre-commit Bash flow). It flags any
-# `db.prepare(...)... .all()` chain where the literal SQL appears not to
-# contain a LIMIT clause. False positives can be silenced with an inline
-# `// eslint-disable-next-line massu/no-unbounded-sql-all -- <reason>` (the
-# ESLint disable comment doubles as the scanner allowlist marker).
-# -------------------------------------------------------
-echo "Check 25: SQL .all() bounded by LIMIT (P-DG-001)"
-CHECK25_VIOLATIONS=0
-check25_scan() {
-  local root="$1"
-  while IFS= read -r f; do
-    [ -z "$f" ] && continue
-    case "$f" in
-      */__tests__/*) continue ;;
-      *.test.ts) continue ;;
-      */dist/*) continue ;;
-      */node_modules/*) continue ;;
-      */.next/*) continue ;;
-    esac
-    # Awk pass extracts `.prepare(... ).all()` chains, checks whether the
-    # captured SQL contains LIMIT, and emits violations.
-    #
-    # CI-vs-local drift fix (2026-05-18 ceremony post-mortem): the original
-    # script used a /*...*/ comment-strip regex that BSD awk parses as
-    # "nonterminated character class" and silently exits → 0 output → no
-    # violations counted. On Linux/gawk it parsed correctly and surfaced
-    # 6 real violations the local pre-push had been missing. Two structural
-    # changes here:
-    #   1. Drop the /*...*/ strip — it was load-bearing only for prose that
-    #      contained SQL inside a block comment, which we don't have in
-    #      this codebase. (Verified by post-fix grep across packages/core/src.)
-    #   2. Replace `\s` (gawk-specific shorthand) with `[[:space:]]` (POSIX
-    #      character class — works on BSD awk AND gawk identically).
-    hits=$("$AWK" '
-      # Block-comment state machine (skips JSDoc / multi-line block comments
-      # so prose mentioning `.prepare(` does NOT false-positive). Works on
-      # BSD awk + gawk identically — no /*...*/ regex needed.
-      #
-      # IMPORTANT: only OPEN a block if not already in one. Without the
-      # `!in_block` guard, a JSDoc continuation line containing the literal
-      # `/*` (e.g. `python/*.ts` glob in prose) would spuriously re-open
-      # the state machine, leading to lines AFTER the real */ being
-      # treated as code instead of comment.
-      !in_block && /\/\*/ && !/\*\// { in_block = 1; next }
-      in_block {
-        if (/\*\//) in_block = 0
-        next
-      }
-      # Track allowlist disable comments on preceding lines. This MUST come before the
-      # comment skip below: the marker IS a `//` line, and with the skip first it was
-      # never seen, so the documented allowlist could not exempt anything (2026-11-26).
-      /eslint-disable-next-line.*massu\/no-unbounded-sql-all/ { allow = NR + 1; next }
-      # Skip pure-comment single-line patterns:
-      #   - lines that begin with `//` or `*` (JSDoc continuation lines)
-      /^[[:space:]]*\/\// { next }
-      /^[[:space:]]*\*/ { next }
-      /\.prepare\(/ { buf = $0; line_start = NR; collecting = 1; next }
-      collecting {
-        buf = buf "\n" $0
-        if (/\.all\(/) {
-          collecting = 0
-          if (NR == allow || line_start == allow) next
-          # SELECT? + LIMIT?-presence test. POSIX [[:space:]] is portable.
-          if (buf ~ /[Ss][Ee][Ll][Ee][Cc][Tt]/ &&
-              buf !~ /[Cc][Oo][Uu][Nn][Tt][[:space:]]*\(/ &&
-              buf !~ /[Ll][Ii][Mm][Ii][Tt][[:space:]]*([$?:]|[0-9])/) {
-            print FILENAME ":" line_start ":" buf
-          }
-        }
-      }
-    ' "$f" 2>/dev/null)
-    if [ -n "$hits" ]; then
-      echo "$hits" >> /tmp/massu-check25-violations.log
-      CHECK25_VIOLATIONS=$((CHECK25_VIOLATIONS + 1))
-    fi
-  done < <(find "$root" -type f \( -name "*.ts" -o -name "*.tsx" \) 2>/dev/null)
-}
-check25_scan "$SRC_DIR"
-if [ -d "$REPO_ROOT/website/src" ]; then
-  check25_scan "$REPO_ROOT/website/src"
-fi
-
-if [ "$CHECK25_VIOLATIONS" -gt 0 ]; then
-  fail "Check 25: $CHECK25_VIOLATIONS file(s) have unbounded .prepare(...).all() chains"
-  head -30 /tmp/massu-check25-violations.log 2>/dev/null
-  rm -f /tmp/massu-check25-violations.log
-else
-  pass "All .prepare(SELECT ...).all() chains carry LIMIT (or are allowlisted)"
-fi
+# Check 25: RETIRED 2026-11-28 (P8-011, plan-2026-07-23-hook-latency-and-silent-loss-fixes).
+# The SQL read-limit check is the ESLint rule `massu/no-unbounded-sql-all` alone, run by
+# `npm run lint --workspace=packages/core` (pre-push [2/22], CI `lint`) and by the website lint.
+# This awk copy missed every one-line `.prepare(...).all()` and matched by text proximity.
 
 # -------------------------------------------------------
 # Check 26: Pre-push ↔ CI parity (plan-2026-05-18-pre-push-ci-parity P3-002)

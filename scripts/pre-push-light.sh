@@ -213,14 +213,25 @@ if [ -n "$NODE_VERSION" ]; then
   fi
 fi
 
-# [2/22] Pattern Scanner (~5s)
-echo -n "[2/22] Pattern Scanner... "
-if bash "$SCRIPT_DIR/massu-pattern-scanner.sh" > /tmp/massu-pattern-scanner.log 2>&1; then
+# [2/22] Pattern Scanner + the core read-limit lint (~15s). The lint is the ONLY implementation
+# of the SQL read-limit check (P8-011, plan-2026-07-23): pattern-scanner Check 25 was deleted.
+# Mirrors the CI `lint` job's `npm run lint --workspace=packages/core`.
+echo -n "[2/22] Pattern Scanner + core lint... "
+P2_FAIL=0
+if ! bash "$SCRIPT_DIR/massu-pattern-scanner.sh" > /tmp/massu-pattern-scanner.log 2>&1; then P2_FAIL=1; fi
+if ! npm run lint --workspace=packages/core > /tmp/massu-core-lint.log 2>&1; then P2_FAIL=$((P2_FAIL + 2)); fi
+if [ "$P2_FAIL" -eq 0 ]; then
   echo "PASS"
 else
   echo "FAIL"
-  echo "  See: /tmp/massu-pattern-scanner.log"
-  grep -E "^\s*FAIL:" /tmp/massu-pattern-scanner.log | head -10
+  if [ $((P2_FAIL & 1)) -ne 0 ]; then
+    echo "  Pattern scanner. See: /tmp/massu-pattern-scanner.log"
+    grep -E "^\s*FAIL:" /tmp/massu-pattern-scanner.log | head -10
+  fi
+  if [ $((P2_FAIL & 2)) -ne 0 ]; then
+    echo "  Core lint. See: /tmp/massu-core-lint.log"
+    grep -E "error|✖" /tmp/massu-core-lint.log | head -10
+  fi
   FAILED=1
 fi
 

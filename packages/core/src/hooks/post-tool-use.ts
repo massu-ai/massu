@@ -37,7 +37,6 @@ let _yamlParser: ((input: string) => unknown) | null = null;
 const parseYaml: (content: string) => unknown = (content) => {
   if (!_yamlParser) {
     // pattern-scanner-allow: require
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
     _yamlParser = (require('yaml') as { parse: (s: string) => unknown }).parse;
   }
   return _yamlParser(content);

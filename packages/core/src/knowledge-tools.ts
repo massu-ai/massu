@@ -1405,6 +1405,7 @@ function handleGaps(db: Database.Database, args: Record<string, unknown>): ToolR
     finally { dataDb?.close(); }
   } else if (checkType === 'incidents') {
     // Find domains with incidents but no prevention patterns
+    // eslint-disable-next-line massu/no-unbounded-sql-all -- one row per incident type
     const incidents = db.prepare(
       "SELECT type, COUNT(*) as cnt FROM knowledge_incidents GROUP BY type ORDER BY cnt DESC"
     ).all() as { type: string; cnt: number }[];
@@ -1451,6 +1452,7 @@ function handleEffectiveness(db: Database.Database, args: Record<string, unknown
     memoryDb = getMemoryDb();
 
     // Count observations that reference CR rules
+    // eslint-disable-next-line massu/no-unbounded-sql-all -- one row per canonical rule id that observations cite
     const observations = memoryDb.prepare(`
       SELECT cr_rule, COUNT(*) as cnt, MAX(created_at) as last_at
       FROM observations

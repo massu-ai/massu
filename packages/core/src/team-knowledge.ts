@@ -301,6 +301,7 @@ function handleTeamExpertise(args: Record<string, unknown>, db: Database.Databas
   }
 
   if (!targetModule) {
+    // eslint-disable-next-line massu/no-unbounded-sql-all -- one row per module with recorded expertise
     const modules = db.prepare(`
       SELECT module, COUNT(DISTINCT developer_id) as developers, MAX(expertise_score) as top_score
       FROM developer_expertise

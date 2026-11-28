@@ -131,6 +131,40 @@ def apply_plant(repo, plant, snap):
             if new != s: open(p, "w").write(new); changed += 1
     return changed
 
+VITEST_CONFIGS = ("vitest.config.ts", "vitest.config.mts", "vitest.config.js", "vitest.config.mjs")
+
+def vitest_root(repo, test):
+    """The directory whose vitest config owns `test`: the nearest ancestor holding a
+    vitest.config.*, derived from the tree (G32), never a list. Returns (root, test path
+    relative to it), or (None, None) when no config owns it.
+
+    Until 2026-11-28 every vitest proof ran from the REPO root. The root config's projects are
+    packages/core and packages/adapter-*, so a website test was never found: vitest printed
+    "No test files found" and exited 1, and the plant run read that exit as "went RED". All 93
+    website proofs were measured that way. The green-first check (baseline_green) is what
+    exposed it, because a missing test also fails the clean run."""
+    repo_abs = os.path.abspath(repo)
+    d = os.path.dirname(os.path.join(repo_abs, test))
+    while True:
+        if any(os.path.exists(os.path.join(d, c)) for c in VITEST_CONFIGS):
+            return d, os.path.relpath(os.path.join(repo_abs, test), d)
+        if d == repo_abs or os.path.dirname(d) == d:
+            return None, None
+        d = os.path.dirname(d)
+
+
+def baseline_green(gid, subject, what):
+    """The one clean-code check every plant recipe runs BEFORE planting (X-7; StrykerJS's
+    initial test run is the same idea). A proof against a subject that already fails proves
+    nothing, and it prints the same "went RED" line a working guard prints. Prints the output
+    tail (X-3) so a red baseline is diagnosable from a CI log."""
+    base = subject()
+    if base.returncode == 0:
+        return True
+    print(f"FAIL [{gid}] BASELINE: {what} is RED before planting (a proof against an already-red {what} proves nothing):\n{base.stdout.decode('utf-8','replace')[-1500:]}", file=sys.stderr)
+    return False
+
+
 def run(reg_path, repo, gid):
     reg = json.load(open(reg_path))
     g = next((x for x in reg["gates"] if x["id"] == gid), None)
@@ -181,8 +215,11 @@ def run(reg_path, repo, gid):
         # ── vitest source-plant / dist-artifact ──
         if kind == "vitest-guard" and recipe in ("source-plant", "dist-artifact"):
             test = g["test"]
+            vroot, vtest = vitest_root(repo, test)
+            if vroot is None:
+                print(f"FAIL [{gid}] no vitest.config.* owns {test} — the test cannot be run", file=sys.stderr); return 1
             def vitest():
-                return sh(["npx", "vitest", "run", test], repo)
+                return sh(["npx", "vitest", "run", vtest], vroot)
             if recipe == "dist-artifact":
                 build = g["build"]; bcwd = os.path.join(repo, g.get("build_cwd", "."))
                 b = sh(build, bcwd)
@@ -191,13 +228,10 @@ def run(reg_path, repo, gid):
                 artifact = g.get("artifact")
                 if artifact and not os.path.exists(os.path.join(repo, artifact)):
                     print(f"FAIL [{gid}] dist artifact missing after build: {artifact}", file=sys.stderr); return 1
-                base = vitest()
-                if base.returncode != 0:
-                    # X-3: print the tail, as the dist-build (:161) and rebuild (:180)
-                    # branches already do. Without it a CI failure of this shape is
-                    # undiagnosable from the log — gate #9's cause had to be recovered
-                    # by an independent route.
-                    print(f"FAIL [{gid}] BASELINE: test is RED before planting (a proof against an already-red test proves nothing):\n{base.stdout.decode('utf-8','replace')[-1500:]}", file=sys.stderr); return 1
+            # X-7: the clean-code check runs for EVERY plant recipe (it ran only for dist-artifact
+            # until 2026-11-28, so 305 source-plant proofs could "go RED" on a test that was already red).
+            if not baseline_green(gid, vitest, "test"):
+                return 1
             changed = apply_plant(repo, g["plant"], snap)
             if changed == 0:
                 print(f"FAIL [{gid}] PLANT changed nothing — the mutation is inert", file=sys.stderr); return 1
@@ -245,6 +279,8 @@ def run(reg_path, repo, gid):
         # ── shell-gate-script with an external plant (plant → run script → assert RED → restore) ──
         if kind == "shell-gate-script" and recipe == "plant":
             script = g["path"]
+            if not baseline_green(gid, lambda: sh(["bash", script], repo), "script"):
+                return 1
             changed = apply_plant(repo, g["plant"], snap)
             if changed == 0:
                 print(f"FAIL [{gid}] PLANT changed nothing", file=sys.stderr); return 1

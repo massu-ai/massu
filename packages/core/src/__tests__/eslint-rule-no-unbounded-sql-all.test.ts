@@ -2,139 +2,83 @@
 // Licensed under BSL 1.1 - see LICENSE file for details.
 
 /**
- * P-DG-001 (plan-stage-d-medium-sweep) drift-guard.
+ * P-DG-001 (plan-stage-d-medium-sweep), widened by P8-011 (plan-2026-07-23-hook-latency-and-silent-loss-fixes).
  *
- * Closes the structural class of bugs where `db.prepare(SELECT ...).all()`
- * has no LIMIT clause. Stage C P-H034 audited and fixed 16+ such queries
- * one-by-one; this rule prevents the class from recurring at the AST level.
- *
- * The rule is loaded directly from <repo>/eslint-rules/no-unbounded-sql-all.js
- * and exercised via hand-built ESTree AST fragments. This isolates the rule
- * from ESLint runtime + parser dependencies that aren't installed in
- * packages/core. The 5+ cases in the plan are covered as:
- *   1. SELECT + LIMIT → no error.
- *   2. SELECT without LIMIT → error.
- *   3. COUNT(...) SELECT → no error.
- *   4. Template literal SQL with LIMIT → no error.
- *   5. Chained .pluck().all() with unbounded SELECT → error (walk skips
- *      intermediate calls).
+ * `massu/no-unbounded-sql-all` is the ONLY implementation of the read-limit check (pattern-scanner
+ * Check 25, its awk copy, was deleted). This runs the real rule through ESLint's RuleTester with
+ * the real TypeScript parser. Every path the rule follows has an `invalid` case that must report
+ * AND a `valid` twin that must not, so a rule that reports everything fails just as one that
+ * reports nothing does.
  */
 
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect } from 'vitest';
+import { ESLint, RuleTester } from 'eslint';
+import { resolve } from 'node:path';
+import tsParser from '@typescript-eslint/parser';
+import rule from '../../../../eslint-rules/no-unbounded-sql-all.js';
 
-// CJS rule loaded via dynamic import to satisfy ESM + JS interop.
-import rule from '../../../../eslint-rules/no-unbounded-sql-all.js'
+RuleTester.describe = describe;
+RuleTester.it = it;
+const tester = new RuleTester({ languageOptions: { parser: tsParser } });
+const err = [{ messageId: 'missingLimit' }];
 
-interface CapturedReport {
-  messageId: string
-}
+tester.run('no-unbounded-sql-all', rule, {
+  valid: [
+    // literal, template, chained: bounded
+    "db.prepare('SELECT id FROM t LIMIT 10').all();",
+    'db.prepare(`SELECT id FROM t WHERE a = ? LIMIT ?`).all(1, 5);',
+    "db.prepare('SELECT id FROM t LIMIT :n').pluck().all({ n: 5 });",
+    // an interpolated LIMIT is a bound
+    'const N = 200; db.prepare(`SELECT path FROM files WHERE x LIMIT ${N}`).all();',
+    // a single aggregate row
+    "db.prepare('SELECT COUNT(*) AS n FROM t').all();",
+    // not a SELECT
+    "db.prepare('DELETE FROM t').all();",
+    // a statement in a const, bounded
+    "const s = db.prepare('SELECT id FROM t LIMIT 5'); s.all();",
+    // SQL in a const, bounded
+    "const SQL = 'SELECT id FROM t LIMIT 5'; db.prepare(SQL).all();",
+    // SQL built at runtime is not judgeable, so it is not reported
+    'let sql = build(); db.prepare(sql).all();',
+    'function f(sql: string) { return db.prepare(sql).all(); }',
+  ],
+  invalid: [
+    { code: "db.prepare('SELECT id FROM t').all();", errors: err },
+    { code: 'db.prepare(`SELECT id FROM t WHERE a = ?`).all(1);', errors: err },
+    { code: "db.prepare('SELECT id FROM t').pluck().all();", errors: err },
+    // the shape Check 25 reached only by text proximity
+    { code: "const s = db.prepare('SELECT id FROM t'); s.all();", errors: err },
+    { code: "const s = db.prepare('SELECT id FROM t'); s.raw().all();", errors: err },
+    { code: "const SQL = 'SELECT id FROM t'; db.prepare(SQL).all();", errors: err },
+    { code: 'const SQL = `SELECT id FROM t WHERE a = ?`; db.prepare(SQL).all(1);', errors: err },
+    // GROUP BY returns one row per group, so COUNT no longer bounds it
+    { code: "db.prepare('SELECT s, COUNT(*) FROM t GROUP BY s HAVING COUNT(*) > 1').all();", errors: err },
+    // the report sits on the .prepare line (where an exemption goes), not on the chain's first line
+    { code: "const r = db\n  .prepare('SELECT id FROM t')\n  .all();", errors: [{ messageId: 'missingLimit', line: 2 }] },
+  ],
+});
 
-function runOnExpression(sql: string, chainBeforeAll: string[] = []): CapturedReport[] {
-  // Hand-build the ESTree shape: <chain>.all(),
-  // where <chain> = db.prepare(SQL)[.x1()[.x2()]...]
-  const prepareCall = {
-    type: 'CallExpression',
-    callee: {
-      type: 'MemberExpression',
-      object: { type: 'Identifier', name: 'db' },
-      property: { type: 'Identifier', name: 'prepare' },
-    },
-    arguments: [
-      sql.startsWith('TEMPLATE:')
-        ? {
-            type: 'TemplateLiteral',
-            quasis: [
-              {
-                type: 'TemplateElement',
-                value: {
-                  raw: sql.slice('TEMPLATE:'.length),
-                  cooked: sql.slice('TEMPLATE:'.length),
-                },
-                tail: true,
-              },
-            ],
-            expressions: [],
-          }
-        : sql === '__variable__'
-          ? { type: 'Identifier', name: 'sql' }
-          : { type: 'Literal', value: sql, raw: JSON.stringify(sql) },
-    ],
-  }
-  let cursor: unknown = prepareCall
-  for (const method of chainBeforeAll) {
-    cursor = {
-      type: 'CallExpression',
-      callee: {
-        type: 'MemberExpression',
-        object: cursor,
-        property: { type: 'Identifier', name: method },
-      },
-      arguments: [],
-    }
-  }
-  const allCall = {
-    type: 'CallExpression',
-    callee: {
-      type: 'MemberExpression',
-      object: cursor,
-      property: { type: 'Identifier', name: 'all' },
-    },
-    arguments: [],
-  }
+// Exemptions are judged by the REAL packages/core config, not a copy of it.
+describe('packages/core lint config: exemptions', () => {
+  const eslint = new ESLint({ cwd: resolve(__dirname, '../..') });
+  const lint = async (code: string) => {
+    const [r] = await eslint.lintText(code, { filePath: 'src/probe.ts' });
+    return r.messages.map((m) => `${m.line}:${m.ruleId ?? 'directive'}`);
+  };
+  const unbounded = "const r = db.prepare('SELECT * FROM domains').all();";
 
-  const reports: CapturedReport[] = []
-  const ctx = {
-    report: (arg: { messageId: string }) => reports.push({ messageId: arg.messageId }),
-  }
-  const visitor = (rule as { create: (c: unknown) => { CallExpression: (n: unknown) => void } }).create(ctx)
-  visitor.CallExpression(allCall)
-  return reports
-}
-
-describe('P-DG-001 ESLint massu/no-unbounded-sql-all rule', () => {
-  it('SELECT with LIMIT → no violation', () => {
-    const reports = runOnExpression(
-      'SELECT * FROM observations ORDER BY id DESC LIMIT 1000',
-    )
-    expect(reports).toHaveLength(0)
-  })
-
-  it('SELECT without LIMIT → violation reported', () => {
-    const reports = runOnExpression(
-      'SELECT * FROM observations WHERE session_id = ?',
-    )
-    expect(reports).toHaveLength(1)
-    expect(reports[0].messageId).toBe('missingLimit')
-  })
-
-  it('SELECT COUNT(*) → no violation (count is bounded by aggregation)', () => {
-    const reports = runOnExpression('SELECT COUNT(*) as count FROM big_table')
-    expect(reports).toHaveLength(0)
-  })
-
-  it('template literal SQL with LIMIT in static portion → no violation', () => {
-    const reports = runOnExpression(
-      'TEMPLATE:SELECT * FROM big_table ORDER BY id DESC LIMIT 100',
-    )
-    expect(reports).toHaveLength(0)
-  })
-
-  it('chained .pluck().all() with unbounded SELECT → violation', () => {
-    const reports = runOnExpression(
-      'SELECT id FROM jobs WHERE status = ?',
-      ['pluck'],
-    )
-    expect(reports).toHaveLength(1)
-    expect(reports[0].messageId).toBe('missingLimit')
-  })
-
-  it('non-literal SQL (variable) → not reported (out of static scope)', () => {
-    const reports = runOnExpression('__variable__')
-    expect(reports).toHaveLength(0)
-  })
-
-  it('SELECT with parameterized LIMIT placeholder → no violation', () => {
-    const reports = runOnExpression('SELECT * FROM t LIMIT ?')
-    expect(reports).toHaveLength(0)
-  })
-})
+  it('an unbounded read fails (positive control: the config loads the rule)', async () => {
+    expect(await lint(unbounded)).toEqual(['1:massu/no-unbounded-sql-all']);
+  });
+  it('an exemption with a reason, directly above the .prepare line, passes', async () => {
+    expect(await lint(`// eslint-disable-next-line massu/no-unbounded-sql-all -- one row per domain\n${unbounded}`)).toEqual([]);
+  });
+  it('an exemption without a reason fails', async () => {
+    const m = await lint(`// eslint-disable-next-line massu/no-unbounded-sql-all\n${unbounded}`);
+    expect(m).toContain('1:@eslint-community/eslint-comments/require-description');
+  });
+  it('an exemption that covers nothing fails', async () => {
+    const m = await lint("// eslint-disable-next-line massu/no-unbounded-sql-all -- stale\nconst n = 1;");
+    expect(m).toEqual(['1:directive']);
+  });
+});

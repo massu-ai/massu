@@ -1,6 +1,6 @@
 {
   "name": "@massu/core",
-  "version": "2.6.0",
+  "version": "2.6.1",
   "type": "module",
   "description": "AI Engineering Governance MCP Server - Session memory, knowledge system, feature registry, code intelligence, rule enforcement, tiered tooling (12 free / 73 total), 56 workflow commands, 11 agents, 20+ patterns",
   "main": "./dist/cli.js",
@@ -23,6 +23,7 @@
   "scripts": {
     "start": "npx tsx src/server.ts",
     "test": "vitest run",
+    "lint": "eslint --max-warnings 0 src",
     "build": "tsc --noEmit && npm run build:cli && npm run build:hooks && npm run build:assets && npm run build:adapter-types && npm run build:adapter-subpath && npm run build:bundle-adapters",
     "build:assets": "node scripts/gen-owned-sidecars.mjs && node scripts/copy-embedder-assets.mjs",
     "build:adapter-types": "tsc -p tsconfig.adapter-types.json",
@@ -53,10 +54,14 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@eslint-community/eslint-plugin-eslint-comments": "^4.8.1",
+    "@eslint-community/eslint-utils": "^4.9.1",
     "@types/better-sqlite3": "^7.6.13",
     "@types/proper-lockfile": "^4.1.4",
+    "@typescript-eslint/parser": "^8.72.1",
     "@vitest/coverage-v8": "^5.1.2",
     "esbuild": "^0.28.1",
+    "eslint": "^9.39.5",
     "semver": "^7.5.0",
     "tsx": "^4.23.0",
     "typescript": "^5.4.0",

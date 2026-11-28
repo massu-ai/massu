@@ -144,10 +144,8 @@ function promptHidden(question: string): Promise<string> {
     // Suppress echo of the typed key: write the prompt itself once, but nothing
     // for the subsequent keystrokes.
     let promptWritten = false;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (rl as any)._writeToOutput = (chunk: string): void => {
       if (!promptWritten) {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
         (rl as any).output.write(question);
         promptWritten = true;
       }

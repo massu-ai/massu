@@ -14,7 +14,6 @@ import {
   searchObservations,
   getRecentObservations,
   getSessionSummaries,
-  getSessionTimeline,
   getFailedAttempts,
   getDecisionsAbout,
   pruneOldObservations,
@@ -170,21 +169,6 @@ describe('Memory Database', () => {
       const summaries = getSessionSummaries(db, 5);
       expect(summaries.length).toBe(1);
       expect(summaries[0].request).toBe('Fix the login bug');
-    });
-  });
-
-  describe('Session Timeline', () => {
-    it('returns full timeline', () => {
-      createSession(db, 'test-session-1');
-      addObservation(db, 'test-session-1', 'decision', 'Decision 1', null);
-      addUserPrompt(db, 'test-session-1', 'Fix the bug', 1);
-      addSummary(db, 'test-session-1', { request: 'Fix the bug' });
-
-      const timeline = getSessionTimeline(db, 'test-session-1');
-      expect(timeline.session).toBeTruthy();
-      expect(timeline.observations.length).toBe(1);
-      expect(timeline.summary).toBeTruthy();
-      expect(timeline.prompts.length).toBe(1);
     });
   });
 

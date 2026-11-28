@@ -24,6 +24,7 @@ export function buildPythonCouplingIndex(dataDb: Database.Database): number {
   const srcDir = join(projectRoot, config.paths.source);
 
   // Get all routes from DB
+  // eslint-disable-next-line massu/no-unbounded-sql-all -- the analysis needs the whole index of the project's own code; a LIMIT would silently drop part of it
   const routes = dataDb.prepare(`SELECT id, method, path FROM ${t('py_routes')}`).all() as {
     id: number; method: string; path: string;
   }[];

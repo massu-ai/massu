@@ -183,6 +183,7 @@ export function searchFeatures(
 }
 
 export function getFeaturesByDomain(db: Database.Database, domain: string): Feature[] {
+  // eslint-disable-next-line massu/no-unbounded-sql-all -- the features registered in one domain
   const rows = db.prepare(`SELECT * FROM ${t('sentinel')} WHERE domain = ? ORDER BY subdomain, feature_key`).all(domain) as Record<string, unknown>[];
   return rows.map(toFeature);
 }
@@ -226,9 +227,13 @@ export function getFeatureDetail(db: Database.Database, featureKeyOrId: string |
   }
   if (!feature) return null;
 
+  // eslint-disable-next-line massu/no-unbounded-sql-all -- the rows linked to one feature
   const components = db.prepare(`SELECT * FROM ${t('sentinel_components')} WHERE feature_id = ?`).all(feature.id) as FeatureComponent[];
+  // eslint-disable-next-line massu/no-unbounded-sql-all -- the rows linked to one feature
   const procedures = db.prepare(`SELECT * FROM ${t('sentinel_procedures')} WHERE feature_id = ?`).all(feature.id) as FeatureProcedure[];
+  // eslint-disable-next-line massu/no-unbounded-sql-all -- the rows linked to one feature
   const pages = db.prepare(`SELECT * FROM ${t('sentinel_pages')} WHERE feature_id = ?`).all(feature.id) as FeaturePage[];
+  // eslint-disable-next-line massu/no-unbounded-sql-all -- the rows linked to one feature
   const dependencies = db.prepare(`SELECT * FROM ${t('sentinel_deps')} WHERE feature_id = ?`).all(feature.id) as FeatureDep[];
   const changelog = db.prepare(`SELECT * FROM ${t('sentinel_changelog')} WHERE feature_id = ? ORDER BY created_at DESC LIMIT 50`).all(feature.id) as FeatureChangeLog[];
 
@@ -404,8 +409,11 @@ export function validateFeatures(db: Database.Database, domainFilter?: string): 
 
   for (const row of features) {
     const feature = toFeature(row);
+    // eslint-disable-next-line massu/no-unbounded-sql-all -- the rows linked to one feature
     const components = db.prepare(`SELECT * FROM ${t('sentinel_components')} WHERE feature_id = ?`).all(feature.id) as FeatureComponent[];
+    // eslint-disable-next-line massu/no-unbounded-sql-all -- the rows linked to one feature
     const procedures = db.prepare(`SELECT * FROM ${t('sentinel_procedures')} WHERE feature_id = ?`).all(feature.id) as FeatureProcedure[];
+    // eslint-disable-next-line massu/no-unbounded-sql-all -- the rows linked to one feature
     const pages = db.prepare(`SELECT * FROM ${t('sentinel_pages')} WHERE feature_id = ?`).all(feature.id) as FeaturePage[];
 
     const missingComponents: string[] = [];
@@ -486,6 +494,7 @@ export function checkParity(db: Database.Database, oldFiles: string[], newFiles:
   // Find features linked to old files
   const oldFeatureIds = new Set<number>();
   for (const file of oldFiles) {
+    // eslint-disable-next-line massu/no-unbounded-sql-all -- the features linked to one file
     const links = db.prepare(`SELECT feature_id FROM ${t('sentinel_components')} WHERE component_file = ?`).all(file) as { feature_id: number }[];
     for (const link of links) {
       oldFeatureIds.add(link.feature_id);
@@ -495,6 +504,7 @@ export function checkParity(db: Database.Database, oldFiles: string[], newFiles:
   // Find features linked to new files
   const newFeatureIds = new Set<number>();
   for (const file of newFiles) {
+    // eslint-disable-next-line massu/no-unbounded-sql-all -- the features linked to one file
     const links = db.prepare(`SELECT feature_id FROM ${t('sentinel_components')} WHERE component_file = ?`).all(file) as { feature_id: number }[];
     for (const link of links) {
       newFeatureIds.add(link.feature_id);

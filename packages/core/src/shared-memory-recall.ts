@@ -55,7 +55,7 @@ export function enrichAndCapCrossRepo(
   // Bounded lookup: origin + evidence provenance for the shown observation rows.
   const placeholders = obsIds.map(() => '?').join(',');
   // Bounded by the IN(...) list (= the shown observation ids); the explicit LIMIT is
-  // belt-and-braces and satisfies the no-unbounded-.all() rule (Check 25).
+  // belt-and-braces and satisfies the `massu/no-unbounded-sql-all` lint rule.
   const rows = db
     .prepare(`SELECT id, origin, evidence FROM observations WHERE id IN (${placeholders}) LIMIT ${obsIds.length}`)
     .all(...obsIds) as Array<{ id: number; origin: string; evidence: string | null }>;

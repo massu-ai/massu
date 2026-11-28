@@ -289,6 +289,7 @@ export function findAffectedPages(dataDb: Database.Database, file: string): Page
   }
 
   // Now find which pages are in the affected set
+  // eslint-disable-next-line massu/no-unbounded-sql-all -- the analysis needs the whole index of the project's own code; a LIMIT would silently drop part of it
   const allPages = dataDb.prepare(`SELECT * FROM ${t('page_deps')}`).all() as {
     page_file: string; route: string; portal: string;
     components: string; hooks: string; routers: string; tables_touched: string;

@@ -63,7 +63,9 @@ def main():
     if check_only:
         return
     reg["exempt"] = sorted(exempt, key=lambda e: e["path"])
-    json.dump(reg, open(REG, "w"), indent=2)
+    # indent=1 + newline is the registry's own format; indent=2 rewrote all ~19,000 lines on every stamp.
+    with open(REG, "w") as fh:
+        fh.write(json.dumps(reg, indent=1) + "\n")
     print(f"wrote {len(exempt)} exempt entries to {os.path.relpath(REG, ROOT)}")
 
 if __name__ == "__main__":

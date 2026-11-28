@@ -600,7 +600,7 @@ function buildIndexLines(
   planned: ReadonlyArray<{ c: RenderCandidate; relPath: string }>,
   config: MemoryFilesConfig
 ): string[] {
-  // BOUNDED (pattern-scanner Check 25). The region is capped at `indexMaxLines`, so an
+  // BOUNDED (lint rule `massu/no-unbounded-sql-all`). The region is capped at `indexMaxLines`, so an
   // unbounded scan would load the operator's whole corpus into memory to then throw all
   // but ~50 rows away. Ordering + LIMIT is pushed into SQL so the bound is real, not
   // cosmetic. The `+ planned.length` headroom keeps this run's not-yet-committed renders

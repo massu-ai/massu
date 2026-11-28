@@ -372,6 +372,7 @@ function handleSecurityHeatmap(args: Record<string, unknown>, db: Database.Datab
 function handleSecurityTrend(args: Record<string, unknown>, db: Database.Database): ToolResult {
   const days = (args.days as number) ?? 30;
 
+  // eslint-disable-next-line massu/no-unbounded-sql-all -- one row per day in the requested window
   const rows = db.prepare(`
     SELECT date(created_at) as day,
            AVG(risk_score) as avg_risk,

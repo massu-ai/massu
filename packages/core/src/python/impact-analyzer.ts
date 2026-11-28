@@ -36,6 +36,7 @@ export function analyzePythonImpact(dataDb: Database.Database, file: string): Py
   ).all(file) as { class_name: string; table_name: string | null }[];
 
   // 4. Frontend callers (via routes in this file)
+  // eslint-disable-next-line massu/no-unbounded-sql-all -- the routes defined in one file
   const routeIds = dataDb.prepare(`SELECT id FROM ${t('py_routes')} WHERE file = ?`).all(file) as { id: number }[];
   const frontendCallers: string[] = [];
   if (routeIds.length > 0) {

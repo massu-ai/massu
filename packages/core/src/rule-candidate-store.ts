@@ -147,6 +147,7 @@ export function listCandidates(db: Database, status?: CandidateStatus): RuleCand
 export function candidateFunnel(db: Database): Record<CandidateStatus | 'total', number> {
   ensureRuleCandidatesTable(db);
   const rows = db
+    // eslint-disable-next-line massu/no-unbounded-sql-all -- one row per candidate status (a closed set)
     .prepare('SELECT status, COUNT(*) AS n FROM rule_candidates GROUP BY status')
     .all() as Array<{ status: CandidateStatus; n: number }>;
   const out = { proposed: 0, shown: 0, promoted: 0, dismissed: 0, total: 0 };

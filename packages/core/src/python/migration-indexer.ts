@@ -81,10 +81,12 @@ export interface DriftReport {
 }
 
 export function detectMigrationDrift(dataDb: Database.Database): DriftReport {
+  // eslint-disable-next-line massu/no-unbounded-sql-all -- the analysis needs the whole index of the project's own code; a LIMIT would silently drop part of it
   const models = dataDb.prepare(`SELECT class_name, table_name, columns FROM ${t('py_models')} WHERE table_name IS NOT NULL`).all() as {
     class_name: string; table_name: string; columns: string;
   }[];
 
+  // eslint-disable-next-line massu/no-unbounded-sql-all -- the analysis needs the whole index of the project's own code; a LIMIT would silently drop part of it
   const migrations = dataDb.prepare(`SELECT operations FROM ${t('py_migrations')}`).all() as { operations: string }[];
 
   // Collect all tables and columns mentioned in migrations

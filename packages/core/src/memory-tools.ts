@@ -8,7 +8,6 @@ import {
   getRecentObservations,
   getSessionSummaries,
   getLatestSummaryRow,
-  getSessionTimeline,
   getFailedAttempts,
   addObservation,
   assignImportance,

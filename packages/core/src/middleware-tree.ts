@@ -69,6 +69,7 @@ export function isInMiddlewareTree(dataDb: Database.Database, file: string): boo
  * Get all files in the middleware import tree.
  */
 export function getMiddlewareTree(dataDb: Database.Database): string[] {
+  // eslint-disable-next-line massu/no-unbounded-sql-all -- the analysis needs the whole index of the project's own code; a LIMIT would silently drop part of it
   const rows = dataDb.prepare(`SELECT file FROM ${t('middleware_tree')} ORDER BY file`).all() as { file: string }[];
   return rows.map(r => r.file);
 }

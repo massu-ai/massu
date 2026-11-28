@@ -283,7 +283,6 @@ function packRulePromptHash(slug: string, rule: RulePackRule): string {
   // Lazy import keeps `crypto` off the module's import-cost path for the common
   // no-op (Free/Pro) exit; createHash is the same primitive the applier uses.
   // pattern-scanner-allow: require
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
   const { createHash } = require('node:crypto') as typeof import('crypto');
   const body = `${slug}\u0000${rule.destination}\u0000${rule.title}\u0000${
     rule.pattern ?? rule.check ?? rule.description

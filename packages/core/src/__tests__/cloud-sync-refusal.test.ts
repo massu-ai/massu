@@ -25,7 +25,7 @@ vi.mock('../config.ts', async (orig) => {
   };
 });
 
-import { initMemorySchema, enqueueSyncPayload, PENDING_SYNC_MAX_ITEMS, dequeuePendingSync, setMemoryMeta } from '../memory-db.ts';
+import { initMemorySchema, enqueueSyncPayload, PENDING_SYNC_MAX_ITEMS, dequeuePendingSync, setMemoryMeta, discardAllPendingSync } from '../memory-db.ts';
 import {
   syncToCloud,
   drainSyncQueue,
@@ -99,6 +99,17 @@ describe('an account-level refusal (the 2026-11-09 403)', () => {
     expect(r.success).toBe(true);
     expect(readCloudSyncRefusal(db), 'the pause is lifted').toBeNull();
     expect(cloudSyncRefusalBanner(db)).toBeNull();
+  });
+});
+
+describe('clearing the queue on a refusal reads it in batches (P8-011)', () => {
+  it('removes every row across several batches, and an empty queue is a no-op', () => {
+    // Rows written directly: a database from before the queue limit can hold more than one batch.
+    const ins = db.prepare('INSERT INTO pending_sync (payload) VALUES (?)');
+    for (let i = 0; i < 7; i++) ins.run(JSON.stringify({ i }));
+    expect(discardAllPendingSync(db, 'test', 3)).toBe(7);
+    expect(queued(db)).toBe(0);
+    expect(discardAllPendingSync(db, 'test', 3)).toBe(0);
   });
 });
 

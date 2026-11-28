@@ -606,6 +606,7 @@ function handleContext(file: string, dataDb: Database.Database, codegraphDb: Dat
       const docCount = (knowledgeDb.prepare('SELECT COUNT(*) as cnt FROM knowledge_documents').get() as { cnt: number })?.cnt ?? 0;
       if (docCount > 0) {
         // Schema mismatch warnings: check if file references any known-mismatch tables
+        // eslint-disable-next-line massu/no-unbounded-sql-all -- the known schema mismatches declared in config, a short fixed list
         const mismatches = knowledgeDb.prepare('SELECT table_name, wrong_column, correct_column FROM knowledge_schema_mismatches').all() as {
           table_name: string; wrong_column: string; correct_column: string;
         }[];

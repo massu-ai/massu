@@ -1439,24 +1439,56 @@ type PendingSyncRow = { id: number; retry_count: number; last_error: string | nu
  */
 export function discardPendingSync(db: Database.Database, rows: PendingSyncRow[], why: string): number {
   if (rows.length === 0) return 0;
+  reportDiscard(rows.length, deletePendingRows(db, rows), why);
+  return rows.length;
+}
+
+/** Rescue learned rules from these rows, then delete them. Returns how many rules were rescued. */
+function deletePendingRows(db: Database.Database, rows: PendingSyncRow[]): number {
   const rescued = rescueLearningFromStalePayloads(db, rows);
   for (let i = 0; i < rows.length; i += 500) {
     const ids = rows.slice(i, i + 500).map((r) => r.id);
     db.prepare(`DELETE FROM pending_sync WHERE id IN (${ids.map(() => '?').join(',')})`).run(...ids);
   }
+  return rescued;
+}
+
+function reportDiscard(removed: number, rescued: number, why: string): void {
+  if (removed === 0) return;
   if (rescued > 0) {
     process.stderr.write(
-      `[massu] RESCUED ${rescued} learned rule(s) from ${rows.length} discarded payload(s) — ` +
+      `[massu] RESCUED ${rescued} learned rule(s) from ${removed} discarded payload(s) — ` +
         `they were re-queued for delivery, NOT discarded.\n`,
     );
   }
-  process.stderr.write(`[massu] cloud sync: discarded ${rows.length} queued upload(s): ${why}.\n`);
-  return rows.length;
+  process.stderr.write(`[massu] cloud sync: discarded ${removed} queued upload(s): ${why}.\n`);
 }
 
-/** Every queued item, for a refusal that makes all of them undeliverable (401/403). */
-export function allPendingSync(db: Database.Database): PendingSyncRow[] {
-  return db.prepare('SELECT id, retry_count, last_error, payload FROM pending_sync').all() as PendingSyncRow[];
+/**
+ * Discard every queued item, for a refusal that makes all of them undeliverable (401/403).
+ * Reads in batches by id (P8-011): a database from before the queue limit can hold tens of
+ * thousands of rows, and loading them at once is the unbounded read the lint rule forbids.
+ * It stops at the highest id present when it starts, so an item queued meanwhile is kept, as
+ * the earlier one-snapshot version did. Returns how many rows were removed.
+ */
+export function discardAllPendingSync(db: Database.Database, why: string, batchSize = 500): number {
+  const top = (db.prepare('SELECT MAX(id) AS m FROM pending_sync').get() as { m: number | null }).m;
+  if (top === null) return 0;
+  const page = db.prepare(
+    'SELECT id, retry_count, last_error, payload FROM pending_sync WHERE id > ? AND id <= ? ORDER BY id LIMIT ?',
+  );
+  let after = 0;
+  let removed = 0;
+  let rescued = 0;
+  for (;;) {
+    const rows = page.all(after, top, batchSize) as PendingSyncRow[];
+    if (rows.length === 0) break;
+    rescued += deletePendingRows(db, rows);
+    removed += rows.length;
+    after = rows[rows.length - 1].id;
+  }
+  reportDiscard(removed, rescued, why);
+  return removed;
 }
 
 // ============================================================
@@ -2434,28 +2466,6 @@ export function getSessionSummaries(db: Database.Database, limit: number = 10): 
 }
 
 /**
- * Get complete timeline for a session.
- */
-export function getSessionTimeline(db: Database.Database, sessionId: string): {
-  session: Record<string, unknown> | null;
-  observations: Array<Record<string, unknown>>;
-  summary: Record<string, unknown> | null;
-  prompts: Array<Record<string, unknown>>;
-} {
-  const session = db.prepare('SELECT * FROM sessions WHERE session_id = ?').get(sessionId) as Record<string, unknown> | undefined;
-  const observations = db.prepare('SELECT * FROM observations WHERE session_id = ? ORDER BY created_at_epoch ASC').all(sessionId) as Array<Record<string, unknown>>;
-  const summary = getLatestSummaryRow(db, sessionId) as Record<string, unknown> | undefined;
-  const prompts = db.prepare('SELECT * FROM user_prompts WHERE session_id = ? ORDER BY prompt_number ASC').all(sessionId) as Array<Record<string, unknown>>;
-
-  return {
-    session: session ?? null,
-    observations,
-    summary: summary ?? null,
-    prompts,
-  };
-}
-
-/**
  * Get failed attempt observations.
  */
 export function getFailedAttempts(db: Database.Database, query?: string, limit: number = 20): Array<{
@@ -3084,6 +3094,7 @@ export function getSessionStats(db: Database.Database, opts?: {
   if (opts?.sessionId) {
     // Single session stats
     const turns = db.prepare('SELECT COUNT(*) as turn_count, SUM(tool_call_count) as total_tool_calls, SUM(prompt_tokens) as total_prompt_tokens, SUM(response_tokens) as total_response_tokens FROM conversation_turns WHERE session_id = ?').get(opts.sessionId) as Record<string, unknown>;
+    // eslint-disable-next-line massu/no-unbounded-sql-all -- one row per tool name used in one session
     const toolBreakdown = db.prepare('SELECT tool_name, COUNT(*) as count FROM tool_call_details WHERE session_id = ? GROUP BY tool_name ORDER BY count DESC').all(opts.sessionId) as Array<Record<string, unknown>>;
     const session = db.prepare('SELECT * FROM sessions WHERE session_id = ?').get(opts.sessionId) as Record<string, unknown> | undefined;
 

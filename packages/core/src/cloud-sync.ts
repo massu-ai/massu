@@ -9,7 +9,7 @@ import {
   removePendingSync,
   incrementRetryCount,
   discardPendingSync,
-  allPendingSync,
+  discardAllPendingSync,
   getMemoryMeta,
   setMemoryMeta,
 } from './memory-db.ts';
@@ -481,7 +481,7 @@ export async function syncToCloud(
         setMemoryMeta(db, CLOUD_SYNC_REFUSAL_KEY, JSON.stringify({
           status: permanentStatus, reason: permanentReason, at: new Date().toISOString(),
         } satisfies CloudSyncRefusal));
-        discardPendingSync(db, allPendingSync(db), `the cloud refused this account (HTTP ${permanentStatus}: ${permanentReason})`);
+        discardAllPendingSync(db, `the cloud refused this account (HTTP ${permanentStatus}: ${permanentReason})`);
       } catch (err) {
         process.stderr.write(`[massu] WARNING: could not record the cloud-sync refusal: ${err instanceof Error ? err.message : String(err)}\n`);
       }

@@ -320,6 +320,7 @@ function handlePyModels(args: Record<string, unknown>, dataDb: Database.Database
   const lines: string[] = [];
 
   if (args.fk_graph) {
+    // eslint-disable-next-line massu/no-unbounded-sql-all -- the analysis needs the whole index of the project's own code; a LIMIT would silently drop part of it
     const edges = dataDb.prepare(`SELECT * FROM ${t('py_fk_edges')} ORDER BY source_table`).all() as {
       source_table: string; source_column: string; target_table: string; target_column: string;
     }[];
@@ -383,9 +384,11 @@ function handlePyMigrations(args: Record<string, unknown>, dataDb: Database.Data
 
   if (args.drift) {
     // Compare models against migration operations
+    // eslint-disable-next-line massu/no-unbounded-sql-all -- the analysis needs the whole index of the project's own code; a LIMIT would silently drop part of it
     const models = dataDb.prepare(`SELECT class_name, table_name, columns FROM ${t('py_models')}`).all() as {
       class_name: string; table_name: string; columns: string;
     }[];
+    // eslint-disable-next-line massu/no-unbounded-sql-all -- the analysis needs the whole index of the project's own code; a LIMIT would silently drop part of it
     const migrations = dataDb.prepare(`SELECT revision, operations FROM ${t('py_migrations')}`).all() as {
       revision: string; operations: string;
     }[];
@@ -461,6 +464,7 @@ function handlePyDomains(args: Record<string, unknown>, dataDb: Database.Databas
       lines.push(`Allowed imports from: ${domainConfig.allowed_imports_from.join(', ') || 'any'}`);
     }
   } else if (args.crossings) {
+    // eslint-disable-next-line massu/no-unbounded-sql-all -- the analysis needs the whole index of the project's own code; a LIMIT would silently drop part of it
     const imports = dataDb.prepare(`SELECT source_file, target_file FROM ${t('py_imports')}`).all() as {
       source_file: string; target_file: string;
     }[];
@@ -482,6 +486,7 @@ function handlePyDomains(args: Record<string, unknown>, dataDb: Database.Databas
     if (violations.length > 50) lines.push(`... and ${violations.length - 50} more`);
   } else if (args.domain) {
     const domainName = args.domain as string;
+    // eslint-disable-next-line massu/no-unbounded-sql-all -- the analysis needs the whole index of the project's own code; a LIMIT would silently drop part of it
     const allFiles = dataDb.prepare(`SELECT DISTINCT source_file FROM ${t('py_imports')} UNION SELECT DISTINCT target_file FROM ${t('py_imports')}`).all() as { source_file: string }[];
     const filesInDomain = allFiles.filter(f => classifyPythonFileDomain(f.source_file) === domainName);
     lines.push(`## Domain: ${domainName} (${filesInDomain.length} files)`);
@@ -534,6 +539,7 @@ function handlePyImpact(args: Record<string, unknown>, dataDb: Database.Database
   }
 
   // 4. Frontend callers (via routes)
+  // eslint-disable-next-line massu/no-unbounded-sql-all -- the routes defined in one file
   const routeIds = dataDb.prepare(`SELECT id FROM ${t('py_routes')} WHERE file = ?`).all(file) as { id: number }[];
   if (routeIds.length > 0) {
     const placeholders = routeIds.map(() => '?').join(',');

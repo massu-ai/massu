@@ -42,9 +42,9 @@ Create new patterns when existing patterns don't cover a required functionality,
 
 ---
 
-## ZERO-GAP AUDIT LOOP
+## COMPLETION BAR
 
-**Pattern creation does NOT complete until a SINGLE COMPLETE VALIDATION finds ZERO gaps.**
+**Pattern creation does NOT complete until a validation pass finds zero BLOCKING findings (see the blocking rule in `_shared-preamble.md`).**
 
 ```
 Loop:

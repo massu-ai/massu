@@ -248,6 +248,25 @@ d['provenance']['requirements_adjudicated']=n
 json.dump(d,open('$SOT','w'),indent=2)
 "
 
+# 3c per cell — the 2026-11-30 shape: a vocabulary entry added by hand and never measured.
+# Before per-requirement coverage the only signal was 3d's "selected == vocabulary size",
+# which forced a full 8-sweep run; the cell check must name the unmeasured column instead.
+plant_and_demand_red "3c a vocabulary requirement with NO coverage record (unmeasured column)" "
+import json
+d=json.load(open('$SOT'))
+ra=d['provenance']['requirement_adjudication']
+ra.pop(sorted(ra)[0])
+json.dump(d,open('$SOT','w'),indent=2)
+"
+
+# 3c per cell — a probed ledger that cannot say which requirement was measured where.
+plant_and_demand_red "3c probed ledger with requirement_adjudication ABSENT" "
+import json
+d=json.load(open('$SOT'))
+d['provenance'].pop('requirement_adjudication')
+json.dump(d,open('$SOT','w'),indent=2)
+"
+
 # anti-laundering — the PRECONDITION MISSING verdict must exist in the runner
 plant_and_demand_red "anti-laundering PRECONDITION MISSING removed" "
 s=open('$RUNNER').read()

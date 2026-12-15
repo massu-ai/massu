@@ -9,7 +9,7 @@ name: massu-loop-playwright
 
 # Massu Loop Playwright: Browser-Based Audit & Fix Protocol
 
-**Shared rules**: Read `.claude/commands/_shared-preamble.md` for POST-COMPACTION (CR-12), QUALITY STANDARDS, and CR-9 (fix all issues) rules.
+**Shared rules**: Read `.claude/commands/_shared-preamble.md` for POST-COMPACTION (CR-12), QUALITY STANDARDS, and the blocking rule (see `_shared-preamble.md`: fix blocking findings, record the rest) rules.
 
 ---
 
@@ -506,7 +506,7 @@ Compile ALL issues from Phases 1-4 into a single prioritized list:
 ### 5.2 Fix Loop Execution
 
 ```
-issues = ALL findings from Phases 1-4, sorted by priority (P0 first)
+issues = BLOCKING findings from Phases 1-4, sorted by priority (P0 first); non-blocking findings are recorded under "recorded, not blocking"
 fix_count = 0
 
 FOR EACH issue in issues WHERE priority <= P2:
@@ -553,23 +553,23 @@ ELSE:
 
 **NOTE**: Browser retesting after code fixes requires a rebuild/deployment. If the site is built locally, rebuild and re-check. If deployed via CI/CD, note that a deployment is needed and document the expected fix.
 
-### 5.4 Zero-Issue Standard
+### 5.4 Zero-Blocking Standard
 
-The fix loop continues until:
+The fix loop continues until (see the blocking rule in `_shared-preamble.md`):
 
-- ALL P0 and P1 issues have code fixes applied
-- ALL P2 issues are either fixed or documented with justification
+- Every BLOCKING issue has a code fix applied (a finding blocks only if proven by a failing test or planted defect, it breaks a property the change states in writing, and it lies in code the latest change touched)
+- Every other issue is recorded under "recorded, not blocking" (severity still classifies it)
 - Build passes (exit 0)
 - Type check passes (0 errors)
 - No new console errors introduced by fixes
 
-**Partial fixes are NOT acceptable. Every fixable issue must be addressed.**
+**Partial fixes of a blocking issue are NOT acceptable. Non-blocking issues are recorded, not sent back as more work.**
 
 ---
 
 ## PHASE 5.5: MULTI-PERSPECTIVE REVIEW (CR-52)
 
-After the fix loop reaches zero-issue standard, but BEFORE report generation, spawn named reviewer subagents in PARALLEL.
+After the fix loop reaches the zero-blocking standard, but BEFORE report generation, spawn named reviewer subagents in PARALLEL.
 
 **REQUIRED reviewer for browser context**: `massu-ux-reviewer` — accessibility, keyboard navigation, contrast, screen-reader semantics, visual quality.
 
@@ -584,7 +584,7 @@ Each reviewer MUST write evidence JSON to:
 ```
 with fields `{plan_token, reviewer_type, timestamp, gaps_discovered, gaps_fixed, findings: [...]}`.
 
-Fix ALL findings at ALL severity levels before proceeding to Phase 5.6 (CR-45). No severity is exempt.
+Fix BLOCKING findings before proceeding to Phase 5.6; record the rest under "recorded, not blocking" (see the blocking rule in `_shared-preamble.md`). Findings are still classified by severity.
 
 ---
 
@@ -607,12 +607,12 @@ Non-zero exit BLOCKS mark-complete. `MASSU_SKIP_COMPLETION_GATE=1` bypass logged
 
 ## QUALITY SCORING (silent, automatic)
 
-After completing the loop (zero issues + Phase 5.5/5.6 evidence written), self-score against these checks and append one JSONL line to `.claude/metrics/command-scores.jsonl`:
+After completing the loop (zero BLOCKING issues + Phase 5.5/5.6 evidence written), self-score against these checks and append one JSONL line to `.claude/metrics/command-scores.jsonl`:
 
 | Check | Pass condition |
 |-------|---------------|
 | `all_browser_tests_passed` | All Phase 1-4 audits ran and produced findings, all P0/P1 resolved by Phase 5 |
-| `fix_loop_converged` | Fix loop reached zero P0/P1 issues without exceeding circuit-breaker iteration count |
+| `fix_loop_converged` | Fix loop reached zero BLOCKING issues without exceeding circuit-breaker iteration count |
 | `multi_perspective_review_spawned` | **Phase 5.5 mandatory** — loop refuses COMPLETE without evidence-file existence matching this plan's token. See `scripts/massu-loop-completion-gate.sh` (CR-52). |
 | `memory_persisted` | AUTO-LEARNING PROTOCOL executed: at least one `massu_memory_ingest` call or memory file update |
 
@@ -816,13 +816,13 @@ IF massu-loop plan touches UI files:
 1. **NEVER use real client data** -- all test data uses fake/test values only
 2. **NEVER click destructive actions** -- no Delete, Send, Submit on live data
 3. **NEVER skip a phase** -- all 6 phases must execute
-4. **NEVER claim "PASS" with unfixed P0/P1 issues** -- zero-issue standard for critical/high
+4. **NEVER claim "PASS" with an unfixed BLOCKING issue** -- zero-blocking standard
 5. **Evidence over claims** -- every finding has a console message, screenshot, or DOM snapshot
 6. **Fix in code, verify in browser** -- fixes are applied to source files, not browser hacks
 7. **PST timestamps** -- all report timestamps in America/Los_Angeles timezone
 8. **Complete reports** -- even if zero issues found, generate the full report structure
 9. **Follow CLAUDE.md patterns** -- all code fixes must comply with established patterns
-10. **CR-9 always** -- fix ALL issues encountered, whether from current changes or pre-existing
+10. **Blocking rule always** -- fix BLOCKING issues (proven by a failing test or planted defect, breaks a property the change states in writing, in code the latest change touched); record the rest under "recorded, not blocking"
 
 ---
 
@@ -846,11 +846,11 @@ IF massu-loop plan touches UI files:
 | Build fails after fix | Revert fix, investigate build error separately |
 | Fix requires DB change | Document but do NOT apply -- DB changes need separate migration |
 | Fix scope expands beyond page | Document for separate task, fix only the targeted issue |
-| More than 20 issues on one page | Fix P0/P1 first, document P2/P3 for batch fix |
+| More than 20 issues on one page | Fix BLOCKING issues first, record the rest for batch fix |
 
 ### Circuit Breaker
 
-If the fix loop exceeds 5 iterations on the same page without reaching zero issues:
+If the fix loop exceeds 5 iterations on the same page without reaching zero BLOCKING issues (if the same property draws blocking findings in two passes running, stop patching and redesign, starting from an external search):
 
 ```
 CIRCUIT BREAKER: Fix loop stalled after {N} iterations on {URL}.
@@ -889,11 +889,11 @@ Update `.claude/session-state/CURRENT.md` with:
 ### Step 3: Add to Pattern Scanner (if grep-able)
 If the incorrect pattern can be detected by grep, add it to `scripts/massu-pattern-scanner.sh`.
 
-### Step 4: Codebase-Wide Search (CR-9)
+### Step 4: Codebase-Wide Search
 ```bash
 grep -rn "[bad_pattern]" packages/ src/ --include="*.ts" --include="*.tsx"
 ```
-Fix ALL instances, not just the one found on this page.
+Fix every instance of a BLOCKING pattern, not just the one found on this page; record non-blocking instances.
 
 ---
 
@@ -915,7 +915,7 @@ AUTHORIZED_COMMAND: massu-loop-playwright
 5. **PHASE 2**: Interactive testing -- discover and test all interactive elements
 6. **PHASE 3**: Visual audit -- broken images, layout issues, responsive check
 7. **PHASE 4**: Performance audit -- load times, large resources, slow APIs
-8. **PHASE 5**: Fix loop -- triage, fix code, verify, repeat until zero P0/P1 issues
+8. **PHASE 5**: Fix loop -- triage, fix code, verify, repeat until zero BLOCKING issues (re-checks cover only what the fix changed)
 9. **PHASE 6**: Report -- generate comprehensive report, save to filesystem, present to user
 
 **Remember: Find it. Fix it. Prove it. Report it.**

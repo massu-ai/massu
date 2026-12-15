@@ -42,6 +42,12 @@ echo "── [ci-anti-vacuity] Step 0: building adapters + adapter bundle + dist
 npm run build:adapters
 ( cd packages/core && npm run build:bundle-adapters )
 ( cd packages/core && npm run build:hooks && npm run build:cli )
+# website/ is NOT a root workspace (package.json workspaces: packages/*), so the root `npm ci`
+# above never installs its dependencies. Until 2026-11-28 every website proof ran from the repo
+# root and found no test at all, so nothing noticed. Now each proof runs in website/ and is
+# checked green first, and without react/next the first run fails: 13 proofs reported
+# "BASELINE: test is RED" on the v2.6.1 run (46179116100). The ci.yml jobs run the same step.
+( cd website && npm ci )
 
 # ASSERT THE END STATE — never infer it from `npm run` exit 0 (CR-69 / G12). `npm run` can exit 0
 # having emitted nothing, and a missing artifact downstream is rendered by the sweep as

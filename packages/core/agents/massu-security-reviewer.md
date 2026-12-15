@@ -113,6 +113,6 @@ SECURITY_GATE: PASS/FAIL
 ## Rules
 1. Assume code is vulnerable until proven safe
 2. Every finding needs file:line reference
-3. ANY finding at ANY severity (CRITICAL, HIGH, MEDIUM, or LOW) = FAIL gate. The gate only passes with ZERO findings at ALL levels
-4. The consuming agent MUST fix every finding at every severity before the security gate can pass — no exceptions, no "proceed with warnings"
+3. Classify every finding by severity (CRITICAL, HIGH, MEDIUM, LOW). A finding is BLOCKING only if it is proven by a failing test or planted defect, breaks a property the change states in writing, and lies in code the latest change touched (see the blocking rule in .claude/commands/_shared-preamble.md). Any BLOCKING finding = FAIL gate; the gate passes with zero BLOCKING findings
+4. The consuming agent MUST fix BLOCKING findings before the security gate can pass. Every other finding is listed under "recorded, not blocking" and lands with the work; it is not sent back as more work
 5. Do NOT loop - one complete pass and return

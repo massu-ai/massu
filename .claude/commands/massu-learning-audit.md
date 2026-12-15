@@ -40,7 +40,7 @@ Validate that the CR-34 auto-learning protocol is working effectively by checkin
 - **Every CR must have memory** - CRs without entries = learning gaps
 - **Every incident must have scanner rule** - Incidents without grep checks recur
 - **Zero tolerance for recurrence** - Any recurrence_count > 1 is a learning failure
-- **FIX ALL ISSUES ENCOUNTERED (CR-9)** - If any learning gap is discovered, fix it immediately by ingesting the missing memory and adding the missing scanner rule.
+- **FIX BLOCKING LEARNING GAPS (CR-9)** - If a learning gap is proven (failing check) and breaks a stated property of the change, fix it by ingesting the missing memory and adding the missing scanner rule; record other gaps as "recorded, not blocking" (see the blocking rule in `_shared-preamble.md`).
 
 ---
 
@@ -53,7 +53,7 @@ Validate that the CR-34 auto-learning protocol is working effectively by checkin
 Use `mcp__massu-codegraph__massu_memory_search` for each major CR category:
 
 ```
-massu_memory_search query="CR-9 fix all issues"
+massu_memory_search query="CR-9 blocking findings"
 massu_memory_search query="CR-29 config map fallback"
 massu_memory_search query="CR-30 feature parity rebuild"
 massu_memory_search query="CR-33 RLS audit"
@@ -70,7 +70,7 @@ massu_memory_search query="user_profiles not users"
 |----|-------------|---------------------|--------|
 | CR-1 | Verify don't claim | Query required | - |
 | CR-2 | Never assume schema | Query required | - |
-| CR-9 | Fix all issues | Query required | - |
+| CR-9 | Fix all instances of a blocking bug | Query required | - |
 | CR-29 | Config map fallback | Query required | - |
 | CR-30 | Feature parity | Query required | - |
 | CR-33 | RLS audit | Query required | - |

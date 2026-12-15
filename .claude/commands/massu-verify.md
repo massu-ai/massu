@@ -19,12 +19,12 @@ Run ALL applicable VR-* verification checks and produce proof output. This comma
 
 - **Proof > Claims** - Show command output, not summaries
 - **ALL checks run** - Do not skip any applicable verification
-- **Zero tolerance** - Any failure blocks "complete" status
+- **Failing checks block** - Any failing check or test blocks "complete" status; other findings are recorded, not blocking (see the blocking rule in `_shared-preamble.md`)
 - **No assumptions** - Query schema AND data, don't guess
 - **Plan Coverage** - Verify ALL plan items, not just code quality
 - **VR-CONFIG mandatory** - For config-driven features, verify config values match code expectations
 - **VR-TEST mandatory** - ALL tests MUST pass, tests are NEVER optional
-- **FIX ALL ISSUES ENCOUNTERED (CR-9)** - If ANY issue is discovered during verification - whether from current changes OR pre-existing - fix it immediately. "Not in scope" and "pre-existing" are NEVER valid reasons to skip a fix. When fixing a bug, search entire codebase for same pattern and fix ALL instances.
+- **FIX BLOCKING FINDINGS (CR-9)** - A finding blocks only if it is proven by a failing test or planted defect, breaks a property the change states in writing, and lies in code the latest change touched. Fix those immediately and search the codebase for the same pattern (fix all instances of that bug). Every other finding goes under "recorded, not blocking" and lands with the work.
 
 ---
 
@@ -40,7 +40,7 @@ npm test
 | Test State | Action | Verification Complete? |
 |------------|--------|------------------------|
 | All tests pass | Proceed | YES |
-| Any test fails | Fix ALL failures | NO |
+| Any test fails | Fix the failures | NO |
 | Tests not run | Run tests first | NO |
 | "Tests not applicable" | INVALID - tests are ALWAYS applicable | NO |
 
@@ -51,20 +51,20 @@ npm test
 
 ---
 
-## ZERO-GAP AUDIT LOOP
+## BLOCKING-FINDINGS AUDIT LOOP
 
-**This command does NOT complete until a SINGLE COMPLETE AUDIT finds ZERO issues.**
+**This command does NOT complete until a pass finds ZERO BLOCKING findings and the test gate passes on the final bytes.**
 
 ### The Rule
 
 ```
 AUDIT LOOP:
   1. Run ALL verification checks
-  2. Count total gaps/issues found
-  3. IF gaps > 0:
-       - Fix ALL gaps
-       - Re-run ENTIRE audit from Step 1
-  4. IF gaps == 0:
+  2. Count BLOCKING findings (record non-blocking findings separately)
+  3. IF blocking > 0:
+       - Fix the blocking findings
+       - Re-run only what the fix commit changed, plus the test gate on the final bytes
+  4. IF blocking == 0:
        - CERTIFIED COMPLETE
 ```
 
@@ -72,11 +72,11 @@ AUDIT LOOP:
 
 | Scenario | Action |
 |----------|--------|
-| Audit finds 3 issues | Fix all 3, re-run ENTIRE audit |
-| Re-audit finds 1 issue | Fix it, re-run ENTIRE audit |
-| Re-audit finds 0 issues | **NOW** complete |
+| Audit finds 3 blocking issues | Fix all 3, re-check what the fix changed |
+| Re-check finds 1 blocking issue | Fix it, re-check what that fix changed |
+| Re-check finds 0 blocking issues | **NOW** complete |
 
-**Partial re-checks are NOT valid. The ENTIRE audit must pass in a SINGLE run.**
+**Each re-check covers only what the previous fix commit changed. If the same property draws blocking findings in two passes running, stop patching and redesign, starting from an external search.**
 
 ---
 
@@ -765,7 +765,7 @@ If the bad pattern is detectable by grep, add check to `scripts/massu-pattern-sc
 7. Run security checks
 8. Produce verification report
 9. Update session state
-10. If ANY gaps: list fixes needed
-11. If ZERO gaps: report VERIFIED
+10. If any BLOCKING findings: list fixes needed; list the rest as "recorded, not blocking"
+11. If ZERO BLOCKING findings and the test gate passes: report VERIFIED
 
 **Remember: Show the actual command output, not summaries.**

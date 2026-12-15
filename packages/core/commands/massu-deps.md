@@ -25,9 +25,9 @@ Audit project dependencies for **security vulnerabilities**, outdated packages, 
 
 ---
 
-## ZERO-GAP AUDIT LOOP
+## DEPENDENCY COMPLETION BAR
 
-**Dependency updates do NOT complete until a SINGLE COMPLETE AUDIT finds ZERO issues.**
+**Dependency updates do NOT complete until a pass finds zero BLOCKING findings and the test gate passes on the final bytes** (a BLOCKING finding is one proven by a failing test or planted defect, that breaks a property the change states in writing, in code the change touched; see the blocking rule in `_shared-preamble.md`). The npm audit severity floor is a separate security gate and is unchanged.
 
 ### The Rule
 
@@ -35,22 +35,23 @@ Audit project dependencies for **security vulnerabilities**, outdated packages, 
 DEPENDENCY AUDIT LOOP:
   1. Run ALL security and compatibility checks
   2. Count vulnerabilities and issues found
-  3. IF issues > 0:
-       - Fix/update to address issues
-       - Re-run ENTIRE audit from Step 1
-  4. IF issues == 0:
+  3. IF BLOCKING findings > 0:
+       - Fix/update to address them
+       - Re-run only the checks the fix commit could affect
+  4. IF BLOCKING findings == 0 (and the test gate passes):
        - DEPENDENCIES VERIFIED
+       - Record every other finding under "recorded, not blocking"
 ```
 
 ### Completion Requirement
 
 | Scenario | Action |
 |----------|--------|
-| Audit finds 3 vulnerabilities | Fix all 3, re-run ENTIRE audit |
-| Update breaks build | Fix compatibility, re-run ENTIRE audit |
-| Re-audit finds 0 issues | **NOW** dependencies verified |
+| Audit finds 3 blocking vulnerabilities | Fix all 3, re-check what the fix changed |
+| Update breaks build | Fix compatibility, re-check what the fix changed |
+| Re-check finds 0 BLOCKING findings | **NOW** dependencies verified |
 
-**Partial re-checks are NOT valid. The ENTIRE dependency audit must pass in a SINGLE run.**
+**Each re-check covers only what the previous fix commit changed. The full audit runs once, at the start.**
 
 ---
 

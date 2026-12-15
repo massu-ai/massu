@@ -1,10 +1,10 @@
 ---
 name: massu-plan-audit
-description: "When user wants to create a plan AND audit it to zero gaps in one flow, says 'plan audit', 'create and audit plan', or needs the combined create-then-audit workflow"
+description: "When user wants to create a plan AND audit it to the plan bar in one flow, says 'plan audit', 'create and audit plan', or needs the combined create-then-audit workflow"
 allowed-tools: Bash(*), Read(*), Write(*), Edit(*), Grep(*), Glob(*), Task(*)
 ---
 
-# Massu Plan-Audit: Autonomous Plan Creation + Zero-Gap Audit
+# Massu Plan-Audit: Autonomous Plan Creation + Plan-Bar Audit
 
 > **Shared rules apply.** Read `.claude/commands/_shared-preamble.md` before proceeding.
 
@@ -15,14 +15,14 @@ This command COMBINES /massu-create-plan + /massu-plan into ONE uninterrupted fl
 ## What This Command Does
 1. Phase A: Create the plan (follows massu-create-plan protocol)
 2. Phase B: IMMEDIATELY transition to audit loop (follows massu-plan protocol)
-3. Phase C: Loop until zero gaps (no user intervention needed)
-4. Phase D: Present zero-gap plan to user and STOP
+3. Phase C: Fix what the source pass finds, then stop at the plan bar (one source pass with no new P0; no user intervention needed)
+4. Phase D: Present the plan to user and STOP
 
 ## CRITICAL: NO MODE CONFUSION
 - Do NOT enter plan mode. Work in normal mode throughout.
 - Do NOT ask user "should I audit now?" — just do it.
 - Do NOT exit early after plan creation — audit is MANDATORY.
-- The ONLY stopping point is after a clean zero-gap audit pass.
+- The ONLY stopping point is after the plan bar holds (one source pass, no new P0).
 
 ## Execution Protocol
 
@@ -34,13 +34,13 @@ This command COMBINES /massu-create-plan + /massu-plan into ONE uninterrupted fl
 
 ### Phase B: Audit Loop (IMMEDIATE — no pause)
 5. Spawn massu-plan-auditor subagent for audit iteration 1
-6. Parse GAPS_DISCOVERED from result
-7. If gaps > 0: fix plan document, spawn another iteration
-8. If gaps == 0: proceed to Phase C
-9. Maximum 10 iterations
+6. Parse GAPS_DISCOVERED (count of BLOCKING P0 findings) from result
+7. If P0 > 0: fix the plan document, then re-check only what the fix changed; P1/P2 go under "recorded, not blocking"
+8. If no new P0: proceed to Phase C
+9. Maximum 3 iterations; a property drawing P0 twice running means redesign, starting from an external search
 
 ### Phase C: Present to User
-10. Output plan summary with zero-gap certification
+10. Output plan summary with the plan-bar result and any "recorded, not blocking" findings
 11. STOP and WAIT for user to run /massu-loop
 
 ## Rules
@@ -49,8 +49,8 @@ This command COMBINES /massu-create-plan + /massu-plan into ONE uninterrupted fl
 | No plan mode | Stay in normal mode throughout |
 | No pauses between phases | A→B transition is automatic |
 | Audit is mandatory | Creating plan without auditing = INCOMPLETE |
-| Zero gaps required | Only zero-gap plan is presentable |
-| Max 10 audit iterations | Bail and report if not converging |
+| Plan bar required | Only a plan with one source pass and no new P0 is presentable |
+| Max 3 audit iterations | Bail and redesign if not converging |
 | **VR-SPEC-MATCH** | For EVERY plan item with specific CSS classes, component names, layout instructions, or visual specs — the plan MUST include those EXACT strings as verifiable specs. If a plan item says "add a sidebar" without specifying classes/structure, that is a specificity gap. |
 
 ## Literal Spec Verification (Auditor Instruction)

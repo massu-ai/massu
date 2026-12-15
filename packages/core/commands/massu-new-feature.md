@@ -33,13 +33,13 @@ Scaffold new features with **all CLAUDE.md patterns pre-applied**, ensuring corr
 - **Verify each step** - VR-* checks after each component
 - **No shortcuts** - Every feature needs all layers properly built
 - **Pattern scanner must pass** - Before any commit
-- **FIX ALL ISSUES ENCOUNTERED (CR-9)** - If ANY issue is discovered during feature development - whether from current changes OR pre-existing - fix it immediately. "Not in scope" and "pre-existing" are NEVER valid reasons to skip a fix. When fixing a bug, search entire codebase for same pattern and fix ALL instances.
+- **FIX BLOCKING FINDINGS (CR-9)** - A finding blocks only if it is proven by a failing test or planted defect, breaks a property the change states in writing, and lies in code the latest change touched (see the blocking rule in `_shared-preamble.md`). Fix those immediately and search the codebase for the same pattern (fix all instances of that bug). Every other finding goes under "recorded, not blocking" and lands with the work.
 
 ---
 
-## ZERO-GAP AUDIT LOOP
+## BLOCKING-FINDINGS AUDIT LOOP
 
-**Feature implementation does NOT complete until a SINGLE COMPLETE AUDIT finds ZERO issues.**
+**Feature implementation does NOT complete until a pass finds ZERO BLOCKING findings and the test gate passes on the final bytes.**
 
 ### The Rule
 
@@ -47,17 +47,17 @@ Scaffold new features with **all CLAUDE.md patterns pre-applied**, ensuring corr
 FEATURE VERIFICATION LOOP:
   1. Implement feature component
   2. Run ALL verification checks (patterns, types, build, tests)
-  3. Count issues found
-  4. IF issues > 0:
-       - Fix ALL issues
-       - Re-run ENTIRE verification from Step 2
-  5. IF issues == 0:
+  3. Count BLOCKING findings and gate failures (record non-blocking findings separately)
+  4. IF blocking > 0:
+       - Fix the blocking findings
+       - Re-run the gates; re-check only what the fix changed
+  5. IF blocking == 0:
        - Component verified, proceed to next
-  6. After ALL components: Final full audit
-  7. IF final audit gaps > 0:
-       - Fix ALL gaps
-       - Re-run ENTIRE final audit
-  8. IF final audit gaps == 0:
+  6. After ALL components: Final audit of what changed
+  7. IF final audit blocking > 0:
+       - Fix the blocking findings
+       - Re-check only what the fix changed
+  8. IF final audit blocking == 0 AND the test gate passes on the final bytes:
        - FEATURE COMPLETE
 ```
 
@@ -65,11 +65,11 @@ FEATURE VERIFICATION LOOP:
 
 | Scenario | Action |
 |----------|--------|
-| Component fails verification | Fix issues, re-verify ENTIRE component |
-| Final audit finds 2 issues | Fix both, re-run ENTIRE final audit |
-| Final audit finds 0 issues | **NOW** feature complete |
+| Component fails verification | Fix blocking issues, re-check what the fix changed |
+| Final audit finds 2 blocking issues | Fix both, re-check what the fix changed |
+| Final audit finds 0 blocking issues | **NOW** feature complete |
 
-**Partial verification is NOT valid. ALL checks must pass in a SINGLE run.**
+**ALL gates must pass in a SINGLE run on the final bytes. Non-blocking findings are recorded, not blocking.**
 
 ---
 

@@ -73,9 +73,3 @@ export function findPositiveCeilings(fileName: string, text: string): Ceiling[] 
   visit(src);
   return out;
 }
-
-/** The `testTimeout` a vitest config declares, or `null` when it declares none. */
-export function declaredTestTimeout(configText: string): number | null {
-  const m = /\btestTimeout\s*:\s*([0-9_]+)/.exec(configText);
-  return m ? Number(m[1].replace(/_/g, '')) : null;
-}

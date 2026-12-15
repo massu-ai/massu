@@ -5,7 +5,7 @@ allowed-tools: Bash(*), Read(*), Write(*), Edit(*), Grep(*), Glob(*), Task(*)
 ---
 name: massu-plan
 
-# Massu Plan: Continuous Verification Audit Loop (ZERO-GAP STANDARD)
+# Massu Plan: Continuous Verification Audit Loop (PLAN BAR STANDARD)
 
 **Shared rules**: Read `.claude/commands/_shared-preamble.md` before proceeding. CR-9, CR-12 enforced.
 
@@ -35,7 +35,7 @@ name: massu-plan
 ### ALLOWED Actions
 - Research to verify plan feasibility (Read, Grep, Glob)
 - Edit the PLAN DOCUMENT to fix gaps (Write/Edit to docs/plans/)
-- Loop until plan has zero gaps
+- Fix what the source pass finds (P0 first), then stop at the plan bar (see the blocking rule in `_shared-preamble.md`)
 - Present completed plan to user
 - **STOP AND WAIT** for explicit user approval
 
@@ -69,10 +69,10 @@ Write a transition entry to `.massu/workflow-log.md`:
 
 1. Parse plan path from `$ARGUMENTS`
 2. Start the loop: spawn `general-purpose` subagent (via Task tool) for iteration 1
-3. Parse `GAPS_DISCOVERED` from the subagent result
-4. If gaps > 0: fix what the auditor couldn't, spawn another iteration
-5. If gaps == 0: output final report to user
-6. Continue until zero gaps or max 10 iterations
+3. Parse `GAPS_DISCOVERED` (count of BLOCKING P0 findings) from the subagent result
+4. If P0 findings > 0: fix them in the plan document, then run one re-check scoped to the fix commit only
+5. When no new P0 remains: output final report to user (P1/P2 findings go under "recorded, not blocking")
+6. Stop at the plan bar: one source pass with no new P0. Max 3 iterations; a property that draws P0 twice running means redesign, starting from an external search
 7. **Score and append to command-scores.jsonl** (silent)
 
 **The auditor subagent handles**: reading the plan, reading CLAUDE.md, extracting items, running verifications, fixing plan document gaps, returning structured result.
@@ -92,22 +92,22 @@ Write a transition entry to `.massu/workflow-log.md`:
 This command is a **loop controller**. Your job is to:
 1. Spawn a `general-purpose` subagent for ONE audit pass
 2. Parse the structured result (`GAPS_DISCOVERED: N`)
-3. If gaps discovered > 0: the auditor may fix them, but you MUST spawn ANOTHER full pass
-4. Only when a COMPLETE FRESH PASS discovers ZERO gaps can you declare complete
+3. If P0 findings > 0: the auditor fixes them in the plan; spawn ONE re-check covering only what the fix changed (not a fresh full re-audit)
+4. The plan is ready when its plan bar holds: one source pass with no new P0
 
 **You are NOT the auditor. You are the LOOP. The auditor runs inside Task subagents.**
 
 ### CRITICAL: GAPS_DISCOVERED Semantics
 
-**`GAPS_DISCOVERED` = total gaps FOUND during the pass, REGARDLESS of whether they were also fixed.**
+**`GAPS_DISCOVERED` = number of BLOCKING (P0) findings FOUND during the pass, REGARDLESS of whether they were also fixed. P1/P2 findings are reported separately as recorded, not blocking.**
 
 | Scenario | GAPS_DISCOVERED | Loop Action |
 |----------|----------------|-------------|
-| Pass finds 0 gaps | 0 | **EXIT** - audit complete |
-| Pass finds 16 gaps, fixes all 16 | **16** (NOT 0) | **CONTINUE** - must re-audit |
-| Pass finds 3 gaps, fixes 2, 1 needs controller | **3** | **CONTINUE** - fix remaining, re-audit |
+| Pass finds 0 P0 | 0 | **EXIT** - plan bar holds |
+| Pass finds 2 P0, fixes both | **2** (NOT 0) | **RE-CHECK** - scoped to the fix commit only |
+| Pass finds 1 P0, needs controller | **1** | **CONTINUE** - fix it, scoped re-check |
 
-**THE RULE**: A clean pass means zero gaps DISCOVERED from the start. Fixing gaps during a pass does NOT make it a clean pass. Only a fresh pass starting clean and finding nothing wrong proves the plan is correct.
+**THE RULE**: The plan bar is one source pass with no new P0 (operator ruling 2026-12-15; plans are not audited to zero gaps). Fixing a P0 during a pass does not erase it from GAPS_DISCOVERED; the scoped re-check confirms the fix introduced no new P0. A P0 is a defect proven by a command, in text the latest edit touched.
 
 ### Execution Protocol
 
@@ -155,12 +155,12 @@ WHILE true:
     6. If adding tools: verify plan includes VR-TOOL-REG steps
     7. If modifying hooks: verify plan includes VR-HOOK-BUILD
     8. If changing config: verify plan includes VR-CONFIG
-    9. Fix any gaps found in the plan document
+    9. Fix any P0 findings in the plan document; list P1/P2 findings under "recorded, not blocking" and do not loop on them
 
     CRITICAL INSTRUCTION FOR GAPS_DISCOVERED:
-    Report GAPS_DISCOVERED as the total number of gaps you FOUND during this pass,
-    EVEN IF you also fixed them. Finding 16 gaps and fixing all 16 = GAPS_DISCOVERED: 16.
-    A clean pass that finds nothing wrong from the start = GAPS_DISCOVERED: 0.
+    Report GAPS_DISCOVERED as the number of BLOCKING (P0) findings you FOUND during this pass,
+    EVEN IF you also fixed them. Finding 2 P0 and fixing both = GAPS_DISCOVERED: 2.
+    A pass with no P0 = GAPS_DISCOVERED: 0. In a re-check, cover only what the fix commit changed.
 
     Return the structured result block at the end:
     ---STRUCTURED-RESULT---
@@ -177,13 +177,13 @@ WHILE true:
   gaps = parse GAPS_DISCOVERED from result
 
   # Report iteration to user
-  Output: "Iteration {iteration}: {gaps} gaps discovered"
+  Output: "Iteration {iteration}: {gaps} blocking (P0) findings"
 
   IF gaps == 0:
-    Output: "AUDIT COMPLETE - Clean pass with zero gaps discovered in iteration {iteration}"
+    Output: "PLAN BAR HOLDS - no new P0 in iteration {iteration}"
     BREAK
   ELSE:
-    Output: "{gaps} gaps discovered (and possibly fixed) in iteration {iteration}, starting fresh re-audit..."
+    Output: "{gaps} P0 findings in iteration {iteration}, fixed; re-checking only the fix changes..."
     CONTINUE
 END WHILE
 ```
@@ -192,13 +192,13 @@ END WHILE
 
 | Rule | Meaning |
 |------|---------|
-| **NEVER output a final verdict while gaps > 0** | Only a zero-gap-from-start iteration produces the final report |
-| **NEVER treat "found and fixed" as zero gaps** | Fixing during a pass still means gaps were discovered |
-| **NEVER ask user "should I continue?"** | The loop is mandatory |
-| **NEVER stop after fixing gaps** | Requires a FRESH re-audit to verify |
+| **NEVER output a final verdict while a P0 is unfixed** | Only a pass with no new P0 produces the final report |
+| **NEVER treat "found and fixed" as no P0 discovered** | Report the count honestly; the scoped re-check decides |
+| **NEVER ask user "should I continue?"** | Run the scoped re-check |
+| **NEVER re-audit the whole plan after a fix** | Re-check only what the fix commit changed; P1/P2 are recorded, not blocking |
 | **ALWAYS use Task tool for audit passes** | Subagents keep context clean |
 | **ALWAYS parse GAPS_DISCOVERED from result** | This is the loop control variable |
-| **Maximum 10 iterations** | If still failing after 10, report to user |
+| **Maximum 3 iterations** | If a property still draws P0 after 2 passes, stop patching and redesign (external search first) |
 
 ---
 
@@ -633,15 +633,15 @@ If fixes introduce debt: add to Technical Debt Register with concrete removal pl
 
 ---
 
-## Audit Loop (Repeat Until ZERO Gaps)
+## Audit Loop (Stop at the Plan Bar: one source pass, no new P0)
 
 ```
 ITERATION N:
   1. Run PASS A (Inventory & Mapping)
   2. Run PASS B (Verification & Breakage Hunting)
   3. Produce Report
-  4. IF gaps: Build Fix Queue (P0->P1->P2), apply fixes, verify, return to Step 1
-  5. IF zero gaps: Verify completion criteria, produce final report, STOP
+  4. IF P0 findings: fix them, then re-check only what the fix changed; record P1/P2 under "recorded, not blocking"
+  5. IF no new P0: Verify completion criteria, produce final report, STOP
 ```
 
 ### Stop Conditions (ALL must be true)
@@ -750,14 +750,14 @@ After EACH iteration, update `session-state/CURRENT.md` with: audit iteration, s
 
 ## QUALITY SCORING (silent, automatic)
 
-After completing the audit loop (zero gaps achieved), self-score against these checks and append one JSONL line to `.claude/metrics/command-scores.jsonl`:
+After completing the audit loop (plan bar reached), self-score against these checks and append one JSONL line to `.claude/metrics/command-scores.jsonl`:
 
 | Check | Pass condition |
 |-------|---------------|
-| `two_pass_completed` | At least 2 auditor iterations ran (initial pass + verification pass) |
+| `two_pass_completed` | The source pass ran (plus a scoped re-check if it found a P0) |
 | `items_have_acceptance_criteria` | Every plan item has measurable acceptance criteria (not vague descriptions) |
 | `pattern_alignment_checked` | Plan items were checked against CLAUDE.md patterns |
-| `zero_gaps_at_exit` | Final auditor pass returned `GAPS_DISCOVERED: 0` |
+| `zero_gaps_at_exit` | Final auditor pass returned `GAPS_DISCOVERED: 0` (blocking P0 count) |
 
 **Format** (append one line -- do NOT overwrite the file):
 ```json

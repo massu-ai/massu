@@ -10,7 +10,7 @@ name: massu-loop
 
 # CS Loop: Autonomous Execution Protocol
 
-**Shared rules**: Read `.claude/commands/_shared-preamble.md` for POST-COMPACTION (CR-35), QUALITY STANDARDS (CR-14), FIX ALL ISSUES (CR-9) rules.
+**Shared rules**: Read `.claude/commands/_shared-preamble.md` for POST-COMPACTION (CR-35), QUALITY STANDARDS (CR-14), blocking rule (see `_shared-preamble.md`) rules.
 
 ---
 
@@ -53,7 +53,7 @@ This skill is a folder. The following files are available for reference:
 
 ## Objective
 
-Execute task/plan autonomously with **verified proof at every step**. Continue until ZERO gaps with VR-* evidence. Claims without proof are invalid.
+Execute task/plan autonomously with **verified proof at every step**. Continue until a pass has zero BLOCKING findings with VR-* evidence (see the blocking rule in `_shared-preamble.md`). Claims without proof are invalid.
 
 ---
 
@@ -66,14 +66,14 @@ Loop does NOT stop until: (1) every plan item verified 100%, (2) every VR-* chec
 ## NON-NEGOTIABLE RULES
 
 1. **Never claim without proof (CR-1)** - VR-* output must be pasted. "I verified" without output = invalid
-2. **Recursive audit until zero gaps** - Fix and re-verify until gaps = 0
+2. **Recursive audit until zero BLOCKING findings** - Fix blocking findings and re-verify only what the fix commit changed; record the rest under "recorded, not blocking"
 3. **Session state after every iteration** - Update CURRENT.md so compaction recovery can resume (CR-35)
 4. **Component reuse is mandatory** - Check existing modules before creating new
 5. **Tool wiring audit required (CR-11)** - New tools must be wired into tools.ts with 3-function pattern
 6. **Document new patterns immediately (CR-34)** - Ingest to memory, record pattern, update scanner
 7. **Pattern scanner must pass** - `bash scripts/massu-pattern-scanner.sh` exit 0 required before claiming complete
 8. **No workarounds allowed** - TODOs, ts-ignore are BLOCKING violations
-9. **FIX ALL ISSUES ENCOUNTERED (CR-9)** - Fix immediately regardless of origin. "Not in scope" is NEVER valid
+9. **Fix BLOCKING findings immediately; record the rest** - A finding blocks only if it is proven by a failing test or planted defect, breaks a property the change states in writing, and lies in code the latest change touched. Everything else is "recorded, not blocking" and lands with the work
 10. **Stagnation bail-out** - If same item fails 3+ times with same error, stop loop and replan
 
 ---
@@ -105,7 +105,7 @@ Initialize session state:
 
 ## QUALITY SCORING (silent, automatic)
 
-After completing the loop (zero gaps achieved), self-score against these checks and append one JSONL line to `.claude/metrics/command-scores.jsonl`:
+After completing the loop (zero BLOCKING findings achieved), self-score against these checks and append one JSONL line to `.claude/metrics/command-scores.jsonl`:
 
 | Check | Pass condition |
 |-------|---------------|
@@ -175,14 +175,14 @@ Spawn focused review subagents IN PARALLEL (Principle #20):
 - **Security reviewer**: vulnerabilities, auth gaps, input validation, data exposure
 - **Architecture reviewer**: design issues, coupling, pattern compliance, scalability
 
-Fix ALL findings at ALL severity levels before proceeding (CR-45). CRITICAL, HIGH, MEDIUM, LOW — all get fixed. No severity is exempt.
+Fix BLOCKING findings before proceeding; record the rest under "recorded, not blocking" (see the blocking rule in `_shared-preamble.md`). Findings are still classified by severity.
 
 ### Phase 2: Verify (Subagent Loop)
 5. Spawn `general-purpose` subagent (via Task tool) for verification iteration 1
 6. Parse `GAPS_DISCOVERED` from the subagent result (see [references/loop-controller.md](references/loop-controller.md))
-7. If gaps > 0: fix what the auditor identified, spawn another iteration
+7. If blocking gaps > 0: fix what the auditor identified, spawn another iteration covering only what the fix commit changed
 8. If gaps == 0: output final completion report with dual gate evidence
-9. Continue until zero gaps or maximum 10 iterations
+9. Continue until zero BLOCKING findings or maximum 10 iterations
 
 ### Phase 2.1: Post-Build Reflection + MANDATORY Memory Persist (CR-38)
 See [references/auto-learning.md](references/auto-learning.md) for full protocol.

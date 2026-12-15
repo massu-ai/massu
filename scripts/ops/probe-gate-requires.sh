@@ -24,6 +24,8 @@
 #   scripts/ops/probe-gate-requires.sh --list                  # vocabulary + candidate set
 #   scripts/ops/probe-gate-requires.sh --dry-run               # show what would run
 #   scripts/ops/probe-gate-requires.sh --requirement NAME      # probe ONE requirement
+#   scripts/ops/probe-gate-requires.sh --requirement NAME --write  # measure ONE column and
+#                                                              # MERGE it (a new vocab entry)
 #   scripts/ops/probe-gate-requires.sh --write                 # adjudicate all + write SoT
 #   scripts/ops/probe-gate-requires.sh --gates ID[,ID...] --write   # adjudicate only these,
 #                                                              # MERGING into the ledger
@@ -137,6 +139,14 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+
+# --requirement + --write is LEGAL since 2026-11-30, and it is the cheap path for a NEW
+# vocabulary entry: baseline + ONE withdrawal sweep instead of one per requirement. On
+# 2026-11-29 it had to be refused because the write replaced each gate's whole requirement
+# list, so a one-requirement run erased every other column (incident 2026-11-29). The writer
+# now replaces only the (gate, requirement) cells this run measured; see the merge below and
+# PLANT 5 in scripts/tests/test-probe-gate-requires-mutation.sh, which reinstates the old
+# whole-row write and demands it go RED.
 
 for f in "$SOT" "$REGISTRY" "$RUNNER"; do
   [ -r "$f" ] || { echo "${RED}FATAL${NC}: cannot read $f — refusing to probe over nothing (M2)." >&2; exit 2; }
@@ -344,11 +354,16 @@ try:
 except OSError as e:
     sys.exit(f"FATAL: cannot read sweep output {src}: {e}")
 text = re.sub(r"\x1b\[[0-9;]*m", "", text)          # ANSI would defeat ^-anchored patterns
+# ONLY the runner's per-gate result line counts: `ok - <gate-id>` / `not ok - <gate-id>` at
+# column 0 (TAP 14 test-line syntax; see scripts/massu-gate-anti-vacuity.sh). Until 2026-12-02
+# this parsed `OK [id]` and `── id` lines, which no scanner gate ever printed, so all 140
+# scanner gates were unmeasurable and their coverage was filled in by a backfill instead.
 rows = {}
-for m in re.finditer(r"^(OK|FAIL)\s+\[([^\]]+)\]", text, re.M):
-    rows[m.group(2)] = m.group(1)
-for m in re.finditer(r"^── (\S+)$", text, re.M):
-    rows.setdefault(m.group(1), "SEEN")
+for m in re.finditer(r"^(ok|not ok) - (\S+)$", text, re.M):
+    v = "OK" if m.group(1) == "ok" else "FAIL"
+    if rows.get(m.group(2)) == "FAIL":
+        continue                                     # any not-ok for a gate wins
+    rows[m.group(2)] = v
 if not rows:
     sys.exit("FATAL: parsed 0 verdicts from the sweep — 'scanned 0, found 0' is not a pass (M1).")
 with open(dst, "w", encoding="utf-8") as fh:
@@ -522,42 +537,75 @@ export MASSU_REQUIRES_SOT="$NEUTRAL_SOT"
 # ONE chokepoint — the runner is invoked from three places (baseline, withdrawal, per-item
 # confirmation) and all three must be neutralized. Patching them individually is how a fix
 # lands at one site of N (CR-74).
+#
+# A WITHDRAWAL IS ENFORCED, NOT HOPED FOR. Measured 2026-11-30: a full probe withdrew
+# packages/core/dist/detect/adapters/.bundle-shasums.json, and 100 minutes into the sweep a
+# full `npm run build` (17 files under dist, 03:19:10 PST) put it back. Every gate after that
+# saw the artifact, so the withdrawal reported 0 flips — a measurement of nothing — and the
+# run died 4h10m in at restore, unable to say which gate rebuilt it. The runner executes
+# vitest guards and dist-artifact proofs in the REAL tree, so any gate that builds can undo a
+# withdrawal. While anything is withdrawn, the sweep therefore runs under a macOS Seatbelt
+# profile (sandbox-exec; last match wins) that denies writes to exactly the withdrawn paths:
+# a gate that tries to recreate one fails with EPERM naming the path, the confirmation below
+# reads that and names the gate, and the withdrawal stays real for every other gate.
+# Every output line is also copied, timestamped (PT), to <outfile>.stamped, so any event in a
+# sweep can be placed against the gate that was running.
+SBX_PROFILE="$SCRATCH/withdrawn.sb"
+write_deny_profile() {   # writes $SBX_PROFILE from the manifest; returns 2 on an unsafe path
+  local src dst
+  { printf '(version 1)\n(allow default)\n'
+    while IFS=$'\t' read -r src dst; do
+      [ -n "${src:-}" ] && [ -n "${dst:-}" ] || continue
+      case "$src" in *\"*|*\\*) echo "${RED}FATAL${NC}: cannot express '$src' in a Seatbelt profile." >&2; return 2 ;; esac
+      if [ -d "$dst" ]; then printf '(deny file-write* (subpath "%s"))\n' "$src"
+      else printf '(deny file-write* (literal "%s"))\n' "$src"; fi
+    done < "$MANIFEST"
+  } > "$SBX_PROFILE"
+}
 run_sweep() {  # run_sweep <outfile> [extra runner args...]
   local _out="$1"; shift
-  MASSU_REQUIRES_SOT="$NEUTRAL_SOT" bash "$RUNNER" "$@" > "$_out" 2>&1
+  local _sbx=() _rc
+  # EVERY sweep runs sandboxed — the baseline too, with a profile that denies nothing — so the
+  # baseline and a withdrawal differ ONLY in the withdrawn paths. Measured 2026-11-30: being
+  # under sandbox-exec at all, even `(allow default)` alone, fails 5 of command-exec.test.ts's
+  # 27 tests (SUID and RSS probes) with every artifact present. While only the withdrawn arm
+  # was sandboxed, such gates flipped OK -> FAIL and were recorded REQUIRED for an artifact
+  # they never read. A gate that cannot run sandboxed now fails its baseline and is left
+  # unadjudicated instead of mis-annotated.
+  command -v sandbox-exec >/dev/null 2>&1 || {
+    echo "${RED}FATAL${NC}: sandbox-exec is unavailable, so a withdrawal cannot be enforced against" >&2
+    echo "       a gate that rebuilds it — refusing to sweep rather than measure nothing." >&2
+    return 2; }
+  write_deny_profile || return 2
+  _sbx=(sandbox-exec -f "$SBX_PROFILE")
+  MASSU_REQUIRES_SOT="$NEUTRAL_SOT" ${_sbx[@]+"${_sbx[@]}"} bash "$RUNNER" "$@" 2>&1 \
+    | TZ=America/Los_Angeles perl -MPOSIX -ne '
+        BEGIN { open(O, ">", shift) or die "open: $!"; open(T, ">", shift) or die "open: $!";
+                select((select(O), $| = 1)[0]); select((select(T), $| = 1)[0]); }
+        print O $_; print T strftime("%H:%M:%S %Z ", localtime), $_;' "$_out" "$_out.stamped"
+  _rc=("${PIPESTATUS[@]}")
+  # The copier failing would leave a truncated output that parses as a short sweep.
+  [ "${_rc[1]}" -eq 0 ] || { echo "${RED}FATAL${NC}: sweep output copier exited ${_rc[1]}." >&2; return 2; }
+  return "${_rc[0]}"
 }
 
 # The sweep used by the baseline and every withdrawal. Unscoped it is one whole-registry run;
-# under --gates it is one single-gate run per scoped id, concatenated. Concatenating is safe
-# because sweep_verdicts parses per-gate `OK|FAIL [id]` lines, and a single-gate run cannot be
-# truncated by an unrelated gate's abort — the same property the per-item confirmation below
-# already relies on.
-#
-# The exit status reported is the WORST across the scoped runs, never the last one's: a run
-# that aborted must not be masked by a later one that succeeded.
+# under --gates it is ONE runner invocation over exactly the scoped ids (`--gates a,b,c`).
+# Until 2026-12-02 it ran the runner once per scoped id, which paid the runner's fixed setup
+# (~2.5 min measured, run7) per gate: ~12 h of sweeps for the 140 scanner gates. One run can be
+# cut short by a harness abort; the gates after it then have NO result line, so they are
+# unmeasured and named by drift-guard 3c, never mis-measured. Per-item confirmation below
+# still runs each candidate alone.
 run_sweep_selected() {   # run_sweep_selected <outfile>
-  local _out="$1" _gid _one _rc _worst=0 _n=0
+  local _ids
   if [ -z "$SCOPED_IDS" ]; then
-    run_sweep "$_out"
+    run_sweep "$1"
     return $?
   fi
-  : > "$_out"
-  while IFS= read -r _gid; do
-    [ -n "$_gid" ] || continue
-    _one="${_out}.one"
-    run_sweep "$_one" --gate "$_gid"; _rc=$?
-    [ "$_rc" -gt "$_worst" ] && _worst=$_rc
-    cat "$_one" >> "$_out"
-    _n=$((_n + 1))
-  done <<EOF
-$SCOPED_IDS
-EOF
-  # M1 — a scoped sweep that ran zero gates must not read as a clean sweep.
-  if [ "$_n" -eq 0 ]; then
-    echo "FATAL: scoped sweep ran 0 gates — refusing to treat that as a result." >&2
-    return 2
-  fi
-  return $_worst
+  _ids="$(printf '%s\n' "$SCOPED_IDS" | grep -v '^$' | paste -sd, -)"
+  # M1 — a scoped sweep over zero gates must not read as a clean sweep.
+  [ -n "$_ids" ] || { echo "FATAL: scoped sweep has 0 gates — refusing to treat that as a result." >&2; return 2; }
+  run_sweep "$1" --gates "$_ids"
 }
 
 if [ -n "$SCOPED_IDS" ]; then
@@ -765,11 +813,27 @@ try:
     t = re.sub(r"\x1b\[[0-9;]*m", "", open(sys.argv[1], encoding="utf-8", errors="replace").read())
 except OSError:
     print("UNREADABLE"); raise SystemExit(0)
-m = re.search(r"^(OK|FAIL)\s+\[" + re.escape(sys.argv[2]) + r"\]", t, re.M)
-print(m.group(1) if m else ("PRECONDITION" if "PRECONDITION MISSING" in t else "NO_VERDICT"))
+m = re.search(r"^(ok|not ok) - " + re.escape(sys.argv[2]) + r"$", t, re.M)
+print(("OK" if m.group(1) == "ok" else "FAIL") if m else ("PRECONDITION" if "PRECONDITION MISSING" in t else "NO_VERDICT"))
 PY
 )"
-    if [ "$onev" != "$basev" ]; then
+    # A gate that flipped because it tried to RECREATE a withdrawn path (and the write-deny
+    # refused it) produces the artifact itself; it does not require a pre-built one. Name it
+    # and do not record it as REQUIRED. Detected by the EPERM line naming a withdrawn path.
+    rebuilt="$(python3 - "$one" "$MANIFEST" <<'PY'
+import sys
+t = open(sys.argv[1], encoding="utf-8", errors="replace").read().lower()
+for row in open(sys.argv[2], encoding="utf-8"):
+    src = row.split("\t")[0].strip()
+    if src and src.lower() in t and "operation not permitted" in t:
+        print(src); break
+PY
+)" || { echo "${RED}FATAL${NC}: could not read $one for write-denial attribution." >&2; exit 2; }
+    if [ "$onev" != "$basev" ] && [ -n "$rebuilt" ]; then
+      echo "      REBUILDS  $gid   ($basev -> $onev: it tried to recreate $rebuilt and was denied — produces it, does not require it)"
+      printf '%s\t%s\t%s\n' "$name" "$gid" "$rebuilt" >> "$SCRATCH/rebuilders.tsv"
+      KEEP_SCRATCH=1
+    elif [ "$onev" != "$basev" ]; then
       echo "      REQUIRED  $gid   ($basev -> $onev, single-gate exit $orc)"
       printf '%s\tREQUIRED\t%s\n' "$name" "$gid" >> "$RESULTS"
       CONFIRMED=$((CONFIRMED + 1))
@@ -814,11 +878,13 @@ fi
 if [ "$WRITE" -eq 1 ]; then
   HEAD_SHA="$(git rev-parse HEAD)"
   BASE_VERDICTS="$(count_lines "$BASE_TSV")" || exit 2
-  python3 - "$SOT" "$RESULTS" "$HEAD_SHA" "$REG_COUNT" "$REQ_SELECTED" "$REQ_ADJUDICATED" "$BASE_VERDICTS" "$BASE_TSV" "$SCOPED_IDS" <<'PY'
+  python3 - "$SOT" "$RESULTS" "$HEAD_SHA" "$REG_COUNT" "$REQ_SELECTED" "$REQ_ADJUDICATED" "$BASE_VERDICTS" "$BASE_TSV" "$SCOPED_IDS" "$REGISTRY" "$VOCAB_NAMES" <<'PY'
 import json, subprocess, sys
 sot_p, res_p, head = sys.argv[1], sys.argv[2], sys.argv[3]
 reg_count, req_selected, req_adjudicated, base_verdicts = (int(x) for x in sys.argv[4:8])
 base_tsv, scoped_raw = sys.argv[8], sys.argv[9]
+registry_p = sys.argv[10]
+selected = [ln.strip() for ln in sys.argv[11].splitlines() if ln.strip()]
 scoped = [ln.strip() for ln in scoped_raw.splitlines() if ln.strip()]
 sot = json.load(open(sot_p))
 req = {}
@@ -862,22 +928,74 @@ except OSError as e:
 if not measured:
     sys.exit("FATAL: baseline produced 0 gate verdicts — refusing to record an empty adjudicated set (M1).")
 
+prior_prov = sot.get("provenance", {}) or {}
 prior_requires = sot.get("requires") or {}
-prior_adjudicated = set(sot.get("provenance", {}).get("adjudicated_gate_ids") or [])
-prior_unprobeable = set(sot.get("provenance", {}).get("unprobeable_requirements") or [])
+prior_adjudicated = set(prior_prov.get("adjudicated_gate_ids") or [])
+prior_unprobeable = set(prior_prov.get("unprobeable_requirements") or [])
+registry_ids = {g["id"] for g in json.load(open(registry_p))["gates"]}
+vocab = sorted((sot.get("vocabulary") or {}).keys())
+if not selected:
+    sys.exit("FATAL: the writer was handed 0 selected requirements — refusing to merge nothing (M1).")
+unknown_sel = sorted(set(selected) - set(vocab))
+if unknown_sel:
+    sys.exit(f"FATAL: selected requirement(s) {unknown_sel} are not in the vocabulary.")
 
-if scoped:
-    # MERGE. Out-of-scope gates keep their prior adjudication; in-scope gates are REPLACED by
-    # this run's finding — including being DROPPED when they now require nothing, which is a
-    # real result and must not be masked by the old entry surviving.
-    merged = {gid: names for gid, names in prior_requires.items() if gid not in set(scoped)}
-    merged.update(req)
-    sot["requires"] = dict(sorted(merged.items()))
-    adjudicated = prior_adjudicated | measured
-else:
-    sot["requires"] = dict(sorted(req.items()))
-    adjudicated = measured
+# ── THE LEDGER IS WRITTEN PER (gate, requirement) CELL ───────────────────────────────────
+# Until 2026-11-30 a write replaced each measured gate's WHOLE requirement list, so the
+# smallest legal write was "every requirement for these gates". Adding ONE requirement to the
+# vocabulary therefore demanded a full run (baseline + a withdrawal sweep per requirement,
+# ~16 h of machine time) to measure one column, and the one-requirement mode had to be
+# refused because its write erased the other columns (incident 2026-11-29).
+#
+# A cell is (gate, requirement). This run measured exactly measured x selected; it REPLACES
+# those cells — including dropping a requirement a gate no longer has, which is a real
+# finding — and leaves every other cell as it was. This is how incremental mutation testing
+# keeps its ledger (StrykerJS reuses each mutant's prior result unless its own inputs
+# changed): the unit of reuse is the smallest thing measured, never the batch it arrived in.
+# A full run is the special case where the cells are everything.
+cell_sel = set(selected)
+# A column this run selected but could NOT measure (UNPROBEABLE, or NOT_IN_SELECTION for a
+# delta with no applicable gate) produced no verdicts, so it must not REPLACE prior cells —
+# replacing them with nothing would erase real annotations in the dangerous direction. The
+# old whole-row write did exactly that; it is recorded in `unprobeable_requirements` instead.
+replace_cols = cell_sel - set(unprobeable) - set(not_in_selection)
+merged = {}
+for gid in set(prior_requires) | set(req):
+    if gid not in registry_ids:
+        continue  # a gate deleted from the registry can never be re-measured; drop it.
+    kept = [n for n in prior_requires.get(gid, []) if not (gid in measured and n in replace_cols)]
+    names = sorted(set(kept) | set(req.get(gid, [])))
+    if names:
+        merged[gid] = names
+sot["requires"] = dict(sorted(merged.items()))
+
+# Per-requirement coverage. `adjudicated_gate_ids` keeps its meaning — a gate EVERY vocabulary
+# requirement has been measured on — and each requirement records the gates it has been
+# measured on BEYOND that set (normally none), so a partial state is stored exactly and
+# compactly. A vocabulary entry with no record has been measured on NOTHING: a requirement
+# added by hand is an unmeasured column, never an implicitly adjudicated one.
+if prior_prov.get("probed") and "requirement_adjudication" not in prior_prov:
+    sys.exit("FATAL: the ledger is probed but has no provenance.requirement_adjudication, so this "
+             "writer cannot tell which requirements were measured on which gates. Refusing to "
+             "guess (R-011); the record is backfilled once, by hand, with its reason.")
+prior_ra = prior_prov.get("requirement_adjudication") or {}
+cover = {}
+for name in vocab:
+    rec = prior_ra.get(name)
+    cover[name] = (prior_adjudicated | set(rec.get("extra_gate_ids") or [])) if rec else set()
+    if name in cell_sel:
+        cover[name] |= measured
+    cover[name] &= registry_ids
+adjudicated = set.intersection(*cover.values()) if cover else set()
 utc = subprocess.run(["date", "-u", "+%Y-%m-%dT%H:%M:%SZ"], capture_output=True, text=True).stdout.strip()
+ra = {}
+for name in vocab:
+    rec = dict(prior_ra.get(name) or {"probed_at_head": None, "probed_at_utc": None})
+    if name in cell_sel:
+        rec["probed_at_head"], rec["probed_at_utc"] = head, utc
+    rec["extra_gate_ids"] = sorted(cover[name] - adjudicated)
+    ra[name] = rec
+sot["provenance"]["requirement_adjudication"] = ra
 # `gates_probed` used to be set to reg_count unconditionally — a number that says only "the
 # registry had N rows", asserted as if it were a measurement. It now carries the count of
 # gates the BASELINE SWEEP actually returned a verdict for, which is what the withdrawal
@@ -895,8 +1013,10 @@ sot["provenance"].update({
     # vitest guard, overwriting a full run that HAD probed it. That is the "a tool that writes a
     # source of truth it also reads" hazard: each narrow run erodes what a broad one established.
     "unprobeable_requirements": sorted(
-        (set(unprobeable) | (prior_unprobeable & set(not_in_selection))) if scoped
-        else set(unprobeable)
+        # Requirements this run did not select keep their prior verdict: a run learns nothing
+        # about a column it never measured (the same rule as the per-cell `requires` merge).
+        (prior_unprobeable - set(selected)) | set(unprobeable)
+        | (prior_unprobeable & set(not_in_selection))
     ),
     # The SET, not just the count. Invariant 3c reads this to name exactly which registry
     # gates have never been adjudicated, and `--gates` unions into it so a delta costs a

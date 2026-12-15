@@ -237,10 +237,7 @@ Add any CROSS_FINDINGS to the fix queue in Step 4, sorted above individual findi
 
 1. Parse all 3 agent results
 2. Combine findings into a single list, sorted by SEVERITY (CRITICAL first)
-3. Apply ALL fixes:
-   - CRITICAL and HIGH: Fix immediately
-   - MEDIUM: Fix immediately
-   - LOW: Fix immediately (CR-9: fix ALL issues encountered)
+3. Apply fixes for BLOCKING findings (proven by a failing test or planted defect, breaking a stated property, in code this change touched); record the rest under "recorded, not blocking" (see the blocking rule in `_shared-preamble.md`)
 4. Show each fix applied with before/after
 
 ### Step 5: Re-verify

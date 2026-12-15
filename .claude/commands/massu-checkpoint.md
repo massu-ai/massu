@@ -28,8 +28,8 @@ Both Code Quality and Plan Coverage gates must pass (see shared preamble). GAPS_
 This command is a **loop controller** for phase boundary verification:
 1. Spawn a `massu-plan-auditor` subagent for ONE complete 15-step checkpoint pass
 2. Parse the structured result (`GAPS_DISCOVERED: N`)
-3. If gaps > 0: fix gaps, then spawn ANOTHER FRESH checkpoint pass
-4. Only when a COMPLETE FRESH PASS discovers ZERO gaps does checkpoint pass
+3. If BLOCKING gaps > 0: fix them, then spawn ANOTHER checkpoint pass covering only what the fix commit changed
+4. Only when a pass discovers ZERO BLOCKING findings does checkpoint pass (see the blocking rule in `_shared-preamble.md`; non-blocking findings are recorded under "recorded, not blocking")
 
 ### Execution Protocol
 
@@ -44,29 +44,30 @@ WHILE true:
     Execute ONE complete 15-step checkpoint audit.
     Run all verification steps. Fix any gaps you find.
 
-    CRITICAL: GAPS_DISCOVERED = total gaps FOUND during this pass,
-    EVEN IF you also fixed them. Finding 5 gaps and fixing all 5 = GAPS_DISCOVERED: 5.
-    A clean pass that finds nothing wrong from the start = GAPS_DISCOVERED: 0.
+    CRITICAL: GAPS_DISCOVERED = total BLOCKING gaps FOUND during this pass,
+    EVEN IF you also fixed them. Finding 5 blocking gaps and fixing all 5 = GAPS_DISCOVERED: 5.
+    A pass that finds no blocking gap from the start = GAPS_DISCOVERED: 0.
+    List non-blocking findings separately as 'recorded, not blocking'.
 
     Return the structured result block with GAPS_DISCOVERED.
   ")
 
   gaps = parse GAPS_DISCOVERED from result
-  Output: "Checkpoint iteration {iteration}: {gaps} gaps discovered"
+  Output: "Checkpoint iteration {iteration}: {gaps} blocking gaps discovered"
 
   IF gaps == 0:
-    Output: "CHECKPOINT PASSED - Clean pass with zero gaps in iteration {iteration}"
+    Output: "CHECKPOINT PASSED - Zero BLOCKING findings in iteration {iteration}"
     BREAK
   ELSE:
-    Output: "{gaps} gaps discovered, starting fresh re-check..."
+    Output: "{gaps} blocking gaps discovered, re-checking what the fix commit changed..."
     CONTINUE
 END WHILE
 ```
 
 ### Loop Rules
 
-1. NEVER pass checkpoint while gaps > 0 - only a CLEAN zero-gap-from-start iteration allows progression
-2. NEVER treat "found and fixed" as zero gaps
+1. NEVER pass checkpoint while blocking gaps > 0 - only a zero-BLOCKING-from-start iteration allows progression
+2. NEVER treat "found and fixed" as zero blocking gaps
 3. NEVER ask user "should I continue?" - the loop is mandatory
 4. ALWAYS use Task tool for checkpoint passes
 5. Maximum 10 iterations - if still failing, report to user
@@ -75,13 +76,13 @@ END WHILE
 
 ## Objective
 
-Execute full 15-step checkpoint audit for current phase. Require ZERO gaps before allowing progression. Update session state with checkpoint result. Commit only after checkpoint passes.
+Execute full 15-step checkpoint audit for current phase. Require ZERO BLOCKING findings before allowing progression. Update session state with checkpoint result. Commit only after checkpoint passes.
 
 ---
 
 ## NON-NEGOTIABLE RULES
 
-1. Zero gaps required - cannot proceed until gaps = 0
+1. Zero BLOCKING findings required - cannot proceed until blocking gaps = 0
 2. ALL steps executed - no shortcuts (includes Step 0: Plan Coverage)
 3. Proof required - show verification output
 4. Session state update mandatory - record checkpoint result
@@ -89,7 +90,7 @@ Execute full 15-step checkpoint audit for current phase. Require ZERO gaps befor
 6. UI/UX verification required for UI changes
 7. Schema verification required - verify column names against real schema
 8. Plan Coverage required - ALL plan items verified at 100%
-9. FIX ALL ISSUES ENCOUNTERED (CR-9) - pre-existing or current, "not in scope" is NEVER valid
+9. Fix BLOCKING findings; record the rest under "recorded, not blocking" (see the blocking rule in `_shared-preamble.md`)
 
 ---
 
@@ -484,7 +485,7 @@ git add [relevant files]
 git commit -m "$(cat <<'EOF'
 [type]: [description] - Checkpoint [N]
 
-Phase [N] complete with zero gaps.
+Phase [N] complete with zero blocking findings.
 
 Verified:
 - Pattern scanner: PASS
@@ -591,7 +592,7 @@ AUTHORIZED_COMMAND: massu-checkpoint
 5. If gaps == 0: checkpoint passes - proceed to commit
 6. Update session state with checkpoint result
 
-**Zero gaps required. No exceptions. Show all verification output.**
+**Zero BLOCKING findings required. Show all verification output.**
 
 ---
 
@@ -601,4 +602,4 @@ After phase passes:
 1. **Ingest learnings**: `massu_memory_ingest` with type="checkpoint" for bugs, patterns, failed approaches
 2. **Update MEMORY.md**: Record wrong vs correct patterns discovered
 3. **Update pattern scanner**: Add new grep-able bad patterns to `scripts/pattern-scanner.sh`
-4. **Codebase-wide search (CR-9)**: For each bug fixed, verify no other instances exist
+4. **Codebase-wide search**: For each bug fixed, verify no other instances exist (fix blocking instances; record the rest)

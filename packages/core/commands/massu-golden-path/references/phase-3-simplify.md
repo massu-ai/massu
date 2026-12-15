@@ -33,9 +33,9 @@ Spawn IN PARALLEL (one task per agent):
 
 **Pattern Compliance Reviewer** (haiku): ESM compliance (.ts import extensions, no require()), config-driven patterns (no hardcoded project-specific values -- VR-GENERIC), TypeScript strict mode compliance, tool registration (3-function pattern preferred), hook compilation (esbuild compatible), memDb lifecycle (try/finally close), security (input validation, no eval/exec).
 
-## 3.3 Apply ALL Findings
+## 3.3 Apply Blocking Findings
 
-Sort by SEVERITY (CRITICAL -> LOW). Fix ALL (CR-9). Re-run pattern scanner.
+Sort by SEVERITY (CRITICAL -> LOW). Fix BLOCKING findings; record the rest under "recorded, not blocking" (see the blocking rule in `_shared-preamble.md`). Re-run pattern scanner.
 
 ```
 SIMPLIFY_GATE: PASS (N findings, N fixed, 0 remaining)

@@ -36,7 +36,7 @@ Triggered at: End of Phase 1 (after plan creation + audit loop).
 APPROVAL REQUIRED: PLAN
 ===============================================================================
 
-Plan created and audited ({iteration} audit passes, 0 gaps).
+Plan created and audited ({iteration} audit passes; final source pass found no new P0).
 
 PLAN SUMMARY:
 --------------------------------------------------------------------------
@@ -47,7 +47,7 @@ Phases: [list]
 
 Requirements Coverage: [X]/10 dimensions resolved
 Feasibility: VERIFIED (config, files, patterns, security)
-Audit Passes: {iteration} (final pass: 0 gaps)
+Audit Passes: {iteration} (final pass: no new P0)
 --------------------------------------------------------------------------
 
 OPTIONS:

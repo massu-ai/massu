@@ -186,5 +186,5 @@ TYPE_STATUS: PASS/FAIL
 4. User discovery of gaps = audit failure
 5. Plan document gaps: FIX THEM, do not report them unfixed
 6. ALWAYS end with the `=== STRUCTURED RESULT ===` block
-7. `GAPS_FOUND` must be an integer - 0 means clean pass
+7. `GAPS_FOUND` must be an integer counting BLOCKING findings only (see the blocking rule in .claude/commands/_shared-preamble.md) - 0 means a pass with no blocking findings; record non-blocking findings under "recorded, not blocking"
 8. Do NOT loop - do exactly ONE complete pass and return

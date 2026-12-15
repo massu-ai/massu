@@ -50,7 +50,7 @@ Do NOT start verification until VR-PLAN is complete with all domains, checks, ta
 CS Loop is COMPLETE **only when BOTH gates pass: Code Quality AND Plan Coverage**.
 
 ### GATE 1: Code Quality Verification (All Must Pass in SAME Audit Run)
-- [ ] All phases executed, all checkpoints passed with zero gaps
+- [ ] All phases executed, all checkpoints passed with zero BLOCKING findings
 - [ ] Pattern scanner: Exit 0
 - [ ] Type check: 0 errors
 - [ ] Build: Exit 0
@@ -96,7 +96,7 @@ CS Loop is COMPLETE **only when BOTH gates pass: Code Quality AND Plan Coverage*
 ## [CS LOOP - COMPLETE]
 
 ### Dual Verification Certification
-- **Audit loops required**: N (loop #N achieved 0 gaps + 100% coverage)
+- **Audit loops required**: N (loop #N achieved 0 blocking findings + 100% coverage)
 - **Code Quality Gate**: PASS
 - **Plan Coverage Gate**: PASS (X/X items = 100%)
 - **CERTIFIED**: Both gates passed in single complete audit
@@ -104,7 +104,7 @@ CS Loop is COMPLETE **only when BOTH gates pass: Code Quality AND Plan Coverage*
 ### Summary
 - Total iterations: N
 - Total checkpoints: N (all PASSED)
-- Final audit loop: #N - ZERO GAPS + 100% COVERAGE
+- Final audit loop: #N - ZERO BLOCKING FINDINGS + 100% COVERAGE
 
 ### GATE 1: Code Quality Evidence
 | Gate | Command | Result |

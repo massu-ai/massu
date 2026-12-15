@@ -21,7 +21,7 @@ Identify and safely remove dead code (orphaned components, unused exports, unuse
 - **Blast radius analysis** - every removal gets a grep check for references
 - **Build must pass after** - VR-BUILD + VR-TYPE mandatory after removals
 - **No false positives** - if unsure, KEEP the code
-- **FIX ALL ISSUES ENCOUNTERED (CR-9)** - if dead code reveals other issues, fix them too
+- **Fix BLOCKING findings; record the rest** - other issues revealed by dead code are listed under "recorded, not blocking" (see the blocking rule in `_shared-preamble.md`)
 
 ---
 

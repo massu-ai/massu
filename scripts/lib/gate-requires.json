@@ -85,6 +85,14 @@
       ],
       "withdraw_method": "env-redirect",
       "why": "the public mirror clone and its scanner-wired pre-push; absent, a boundary gate exits 1 for want of a repo, not for want of a defect"
+    },
+    "website-deps-installed": {
+      "probe": "test -f website/node_modules/.package-lock.json",
+      "remedy": "(cd website && npm ci)",
+      "withdraw": [
+        "website/node_modules"
+      ],
+      "why": "website/ is not a root workspace, so a root `npm ci` never installs it; a website proof run in website/ then fails on a missing react/next instead of on its plant (run 46179116100)"
     }
   },
   "requires": {
@@ -146,18 +154,57 @@
     ],
     "vitest-guard::packages/core/src/__tests__/session-start-drift.test.ts": [
       "adapters-built"
+    ],
+    "vitest-guard::website/src/__tests__/changelog-parse.test.ts": [
+      "website-deps-installed"
+    ],
+    "vitest-guard::website/src/__tests__/lemon-squeezy-event-atomic.test.ts": [
+      "website-deps-installed"
+    ],
+    "vitest-guard::website/src/__tests__/login-server-rate-limit.test.ts": [
+      "website-deps-installed"
+    ],
+    "vitest-guard::website/src/__tests__/migrations-replay.test.ts": [
+      "website-deps-installed"
+    ],
+    "vitest-guard::website/src/__tests__/plan-token-changelog-coverage.test.ts": [
+      "website-deps-installed"
+    ],
+    "vitest-guard::website/src/__tests__/promotion-analytics-data.test.ts": [
+      "website-deps-installed"
+    ],
+    "vitest-guard::website/src/__tests__/releases-changelog-coverage.test.ts": [
+      "website-deps-installed"
+    ],
+    "vitest-guard::website/src/__tests__/releases-frontmatter-completeness.test.ts": [
+      "website-deps-installed"
+    ],
+    "vitest-guard::website/src/__tests__/sitemap-mainnav-parity.test.ts": [
+      "website-deps-installed"
+    ],
+    "vitest-guard::website/src/__tests__/sitemap-releases-coverage.test.ts": [
+      "website-deps-installed"
+    ],
+    "vitest-guard::website/src/__tests__/sso-disabled-by-default.test.ts": [
+      "website-deps-installed"
+    ],
+    "vitest-guard::website/src/__tests__/sso-idp-allowlist.test.ts": [
+      "website-deps-installed"
+    ],
+    "vitest-guard::website/src/__tests__/stripe-event-atomic.test.ts": [
+      "website-deps-installed"
     ]
   },
   "provenance": {
     "_doc": "Written by scripts/ops/probe-gate-requires.sh. `requires` above is meaningless without it: an annotation set with no record of WHEN it was adjudicated, over HOW MANY gates, is a claim rather than a measurement. `unadjudicated` is reported by the drift-guard, never silently tolerated.",
     "probed": true,
-    "probed_at_head": "5ccd2a1a65d80cf226f81e2790d6d4e13336c16e",
-    "probed_at_utc": "2026-11-28T09:14:40Z",
-    "registry_gates_at_probe": 491,
-    "gates_probed": 1,
+    "probed_at_head": "d50e40c3d1a9fcf56e61e0dd6b91ed9e2a713c29",
+    "probed_at_utc": "2026-12-03T09:46:05Z",
+    "registry_gates_at_probe": 490,
+    "gates_probed": 140,
     "probe_version": 1,
-    "requirements_selected": 6,
-    "requirements_adjudicated": 6,
+    "requirements_selected": 7,
+    "requirements_adjudicated": 7,
     "unprobeable_requirements": [],
     "adjudicated_gate_ids": [
       "eslint::eslint-rules/no-unbounded-sql-all.js",
@@ -174,7 +221,6 @@
       "pattern-scanner-21--3bed643412",
       "pattern-scanner-22--6dcbd78860",
       "pattern-scanner-24--f8587851f2",
-      "pattern-scanner-25--738fd714a6",
       "pattern-scanner-26--4591d48bec",
       "pattern-scanner-26--4a3cc43915",
       "pattern-scanner-26--9ae4d148ef",
@@ -432,7 +478,6 @@
       "vitest-guard::packages/core/src/__tests__/massu-shim-drift-guard.test.ts",
       "vitest-guard::packages/core/src/__tests__/memory-authorship-drift-guard.test.ts",
       "vitest-guard::packages/core/src/__tests__/memory-authorship.test.ts",
-      "vitest-guard::packages/core/src/__tests__/memory-contradiction-check-caller.test.ts",
       "vitest-guard::packages/core/src/__tests__/memory-db-cascade-delete-session.test.ts",
       "vitest-guard::packages/core/src/__tests__/memory-db-maintenance.test.ts",
       "vitest-guard::packages/core/src/__tests__/memory-db-timestamp-write-drift-guard.test.ts",
@@ -631,7 +676,6 @@
       "vitest-guard::website/src/__tests__/releases-changelog-coverage.test.ts",
       "vitest-guard::website/src/__tests__/releases-frontmatter-completeness.test.ts",
       "vitest-guard::website/src/__tests__/route-schema-symmetry.test.ts",
-      "vitest-guard::website/src/__tests__/ruleset-allowlist-mirror.test.ts",
       "vitest-guard::website/src/__tests__/ruleset-allowlist-single-definition.test.ts",
       "vitest-guard::website/src/__tests__/ruleset-bypass-actors-pin.test.ts",
       "vitest-guard::website/src/__tests__/ruleset-context-coverage.test.ts",
@@ -654,6 +698,45 @@
       "vitest-guard::website/src/__tests__/workflow-style-constraints.test.ts",
       "vitest-guard::website/src/__tests__/workflow-uniqueness.test.ts"
     ],
-    "adjudicated_gate_ids_backfilled": "One-time backfill 2026-07-29: derived from the registry at probed_at_head 881861ab70449b21cfc729a8ad88768fc561f172, NOT from recorded per-gate verdicts — the probe did not record gate ids before the --gates change. It therefore asserts exactly what registry_gates_at_probe already asserted, no more. Subsequent runs record the measured set directly."
+    "adjudicated_gate_ids_backfilled": "One-time backfill 2026-07-29: derived from the registry at probed_at_head 881861ab70449b21cfc729a8ad88768fc561f172, NOT from recorded per-gate verdicts — the probe did not record gate ids before the --gates change. It therefore asserts exactly what registry_gates_at_probe already asserted, no more. Subsequent runs record the measured set directly.",
+    "requirement_adjudication": {
+      "adapter-bundle-built": {
+        "probed_at_head": "d50e40c3d1a9fcf56e61e0dd6b91ed9e2a713c29",
+        "probed_at_utc": "2026-12-03T09:46:05Z",
+        "extra_gate_ids": []
+      },
+      "adapters-built": {
+        "probed_at_head": "d50e40c3d1a9fcf56e61e0dd6b91ed9e2a713c29",
+        "probed_at_utc": "2026-12-03T09:46:05Z",
+        "extra_gate_ids": []
+      },
+      "cli-built": {
+        "probed_at_head": "d50e40c3d1a9fcf56e61e0dd6b91ed9e2a713c29",
+        "probed_at_utc": "2026-12-03T09:46:05Z",
+        "extra_gate_ids": []
+      },
+      "full-git-history": {
+        "probed_at_head": "d50e40c3d1a9fcf56e61e0dd6b91ed9e2a713c29",
+        "probed_at_utc": "2026-12-03T09:46:05Z",
+        "extra_gate_ids": []
+      },
+      "hooks-built": {
+        "probed_at_head": "d50e40c3d1a9fcf56e61e0dd6b91ed9e2a713c29",
+        "probed_at_utc": "2026-12-03T09:46:05Z",
+        "extra_gate_ids": []
+      },
+      "public-mirror-wired": {
+        "probed_at_head": "d50e40c3d1a9fcf56e61e0dd6b91ed9e2a713c29",
+        "probed_at_utc": "2026-12-03T09:46:05Z",
+        "extra_gate_ids": []
+      },
+      "website-deps-installed": {
+        "probed_at_head": "d50e40c3d1a9fcf56e61e0dd6b91ed9e2a713c29",
+        "probed_at_utc": "2026-12-03T09:46:05Z",
+        "extra_gate_ids": []
+      }
+    },
+    "requirement_adjudication_backfilled": "One-time backfill 2026-11-30, when the ledger moved to per-(gate, requirement) cells. Until then every write adjudicated ALL vocabulary requirements together, so each of the 6 requirements in the committed vocabulary was measured on exactly adjudicated_gate_ids (extra_gate_ids empty). No per-requirement head or time was ever recorded, so both are null rather than guessed.",
+    "scanner_gate_coverage_removed": "2026-12-02: the 140 shell-failpoint (scanner) gates were removed from every coverage list. No probe run had ever read a verdict for one: the parser keyed on `OK [id]` / `── id` lines, which scanner gates never print, and they entered adjudicated_gate_ids by a backfill (6591f007: gates_probed 271 vs 412 listed). Re-measured via the runner's per-gate result line."
   }
 }

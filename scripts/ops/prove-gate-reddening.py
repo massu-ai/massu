@@ -43,7 +43,9 @@
 # trichotomy that this ledger depends on:
 #
 #       0  proved RED — the guard can fail
-#       1  stayed GREEN under its own plant -> DECORATION, a defect
+#       1  NOT PROVEN a guard, a defect. NOT only "stayed GREEN under its own plant": the
+#          executor also returns 1 for a test RED before planting, an inert plant, a bogus
+#          oracle, a missing test or proof script, and a failed build. It prints which one.
 #       2  COULD NOT MEASURE (dirty tree, PLANT TARGET ABSENT, unknown recipe, restore leak)
 #
 # ONLY EXIT 0 MAY WRITE A PROOF, AND EXIT 2 MAY NEVER CLEAR A STALE ONE. Could-not-measure and
@@ -411,8 +413,12 @@ def main():
         elif rc == 1:
             # A DEFECT, and the whole reason this tool exists. The prior proof is left exactly
             # as it was: this run did not disprove the old content, it disproved the new.
-            print(f"DECORATION [{gid}] stayed GREEN under its own plant — the gate proves nothing.",
-                  file=sys.stderr)
+            # rc 1 is every way the executor can fail to prove a guard (red baseline, inert
+            # plant, bogus oracle, stayed green, ...). Do not name one cause for all of them:
+            # on 2026-11-29 two red BASELINES were reported here as "stayed GREEN". The
+            # executor's own FAIL line just above says which one it was.
+            print(f"NOT PROVEN [{gid}] the executor could not prove this gate reddens "
+                  f"(exit 1) — the FAIL line above names why.", file=sys.stderr)
             decoration += 1
         else:
             # ⛔ EXIT 2 IS NOT A VERDICT. Leave any existing proof untouched: overwriting it
@@ -426,11 +432,12 @@ def main():
 
     print(f"\nattempted    : {len(todo)}")
     print(f"  proved RED : {proved}")
-    print(f"  DECORATION : {decoration}")
+    print(f"  NOT PROVEN : {decoration}")
     print(f"  UNMEASURABLE: {unmeasurable}")
 
     if decoration:
-        print(f"\nFAIL: {decoration} gate(s) stayed GREEN under their own plant.", file=sys.stderr)
+        print(f"\nFAIL: {decoration} gate(s) NOT PROVEN to redden — each FAIL line above names why.",
+              file=sys.stderr)
         return 1
     if unmeasurable:
         print(f"\nFAIL: {unmeasurable} gate(s) could not be measured — that is not a pass.",

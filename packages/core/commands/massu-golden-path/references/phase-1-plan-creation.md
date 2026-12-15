@@ -122,7 +122,7 @@ Write plan to: `docs/plans/[YYYY-MM-DD]-[feature-name].md`
 [GOLDEN PATH -- PHASE 1C: PLAN AUDIT LOOP]
 ```
 
-Run audit loop using subagent architecture (prevents early termination):
+Run the plan audit using subagent architecture (prevents early termination). Plan bar: one source-reading pass with no new P0; fix what it finds, then stop (no audit-to-zero loop):
 
 ```
 iteration = 0
@@ -135,14 +135,14 @@ WHILE true:
     Check: VR-PLAN-FEASIBILITY, VR-PLAN-SPECIFICITY, Pattern Alignment, Config Reality.
     Fix any plan document gaps you find.
 
-    CRITICAL: Report GAPS_DISCOVERED as total gaps FOUND, EVEN IF you fixed them.
-    Finding N gaps and fixing all N = GAPS_DISCOVERED: N.
-    A clean pass finding nothing = GAPS_DISCOVERED: 0.
+    CRITICAL: Report GAPS_DISCOVERED as total BLOCKING gaps FOUND (new P0), EVEN IF you fixed them.
+    Finding N blocking gaps and fixing all N = GAPS_DISCOVERED: N.
+    A pass finding no new P0 = GAPS_DISCOVERED: 0. Record non-blocking findings under 'recorded, not blocking'.
   ")
 
   gaps = parse GAPS_DISCOVERED from result
-  IF gaps == 0: BREAK (clean pass)
-  ELSE: CONTINUE (re-audit)
+  IF gaps == 0: BREAK (plan bar met)
+  ELSE: CONTINUE (next pass covers only what the fixes changed)
 
   IF iteration >= 10: Report to user, ask how to proceed
 END WHILE

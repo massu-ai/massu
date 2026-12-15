@@ -6,7 +6,7 @@ order: 43
 
 # /massu-verify
 
-Runs all applicable VR-* verification checks against the current work and produces a report with actual command output as proof. It enforces a zero-gap audit loop where all checks must pass in a single run before verification is complete.
+Runs all applicable VR-* verification checks against the current work and produces a report with actual command output as proof. It reports VERIFIED when no blocking findings remain and the test gate passes on the final code.
 
 ## Usage
 
@@ -51,9 +51,9 @@ Verification uses two independent gates that both must pass:
 1. **Code Quality Gate** -- All VR-* checks pass, patterns comply, no security issues
 2. **Plan Coverage Gate** -- Every plan deliverable is verified (100% coverage required)
 
-### Zero-Gap Audit Loop
+### Completion Bar
 
-If any check fails, all issues are fixed and the entire audit re-runs from the beginning. Partial re-checks are not valid. The command only reports VERIFIED when a single complete pass finds zero issues.
+A finding blocks only if a failing test proves it, it breaks a property the change states in writing, and it lies in code the latest change touched. If a check produces a blocking finding, it is fixed and the re-check covers only what the fix changed. Every other finding is recorded and lands with the work. The command reports VERIFIED when a pass finds zero blocking findings and the test gate passes on the final code.
 
 ## Output
 

@@ -58,8 +58,14 @@ export function vitestDefaultReporters(env = process.env) {
  *
  * ⛔ RUN ROOTS ONLY. `reporters` is a member of vitest's `NonProjectOptions`, so a
  * `defineProject` config cannot express it — calling this on one would produce a config field
- * the type system omits and vitest ignores, i.e. a silently unarmed run. A project is always
- * run by a root, and arming the root covers it.
+ * the type system omits and vitest ignores, i.e. a silently unarmed run.
+ *
+ * ⛔ ARMING A ROOT DOES NOT RETIRE ITS PROJECTS' CEILINGS (measured 2026-12-06 with
+ * scripts/lib/vitest-effective-scope.mjs). `testTimeout`/`hookTimeout` are PROJECT options and a
+ * project does not inherit them from the root, so a `defineProject` adapter under the armed repo
+ * root still enforced vitest's 5 s / 10 s. Any config that is ALSO run on its own (its package's
+ * `npm test` is `vitest run`) is a run root: write it with `defineConfig` and call this, as
+ * packages/core and both adapters do.
  *
  * @param {object} config a config object (typically the result of `defineConfig({...})`)
  * @returns {object} the same shape, armed

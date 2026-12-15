@@ -16,7 +16,7 @@ Run a continuous AUDIT -> FIX -> VERIFY -> RE-AUDIT loop that proves (with evide
 1. **The Plan** (source of truth for requirements)
 2. **CLAUDE.md** (source of truth for patterns, constraints, architecture)
 
-The loop MUST continue until a full audit produces ZERO gaps, ZERO failures, and ZERO verification errors.
+The loop continues until a pass produces ZERO BLOCKING findings and every gate passes on the final bytes (see the blocking rule in `_shared-preamble.md`). Non-blocking findings are recorded, not sent back as more work.
 
 ---
 
@@ -88,34 +88,34 @@ Both Code Quality and Plan Coverage gates must pass. Code Quality: PASS + Plan C
 1. Do NOT commit unless ALL gates pass -- no downgrading failures to warnings
 2. Do NOT push unless user explicitly instructs (`/massu-push` for full verification)
 3. Plan Coverage verification required -- 100% item-by-item proof (VR-PLAN-COVERAGE)
-4. FIX ALL ISSUES ENCOUNTERED (CR-9) -- whether current or pre-existing, all severities
+4. Fix BLOCKING findings and failing gates (CR-9: fix every instance of the same bad pattern); record other findings under "recorded, not blocking"
 5. Auto-learn every fix -- record pattern, update scanner
 6. **Proof > reasoning. Commands > assumptions.**
 
 ---
 
-## ZERO-GAP AUDIT LOOP
+## BLOCKING-FINDINGS AUDIT LOOP
 
-**This commit does NOT proceed until a SINGLE COMPLETE AUDIT finds ZERO issues.**
+**This commit does NOT proceed until a pass finds ZERO BLOCKING findings and all gates pass on the final bytes.**
 
 ```
 COMMIT AUDIT LOOP:
   1. Run ALL pre-commit checks (Gates 1-10)
-  2. Count total gaps/failures found
-  3. IF gaps > 0:
-       - Fix ALL gaps
-       - Re-run ENTIRE audit from Step 1
-  4. IF gaps == 0:
+  2. Count BLOCKING findings and gate failures (record non-blocking findings separately)
+  3. IF blocking > 0:
+       - Fix the blocking findings
+       - Re-run the gates on the final bytes; re-review only what the fix changed
+  4. IF blocking == 0 AND all gates pass:
        - COMMIT ALLOWED
 ```
 
 | Scenario | Action |
 |----------|--------|
-| Pre-commit finds 3 issues | Fix all 3, re-run ENTIRE check |
-| Re-check finds 1 issue | Fix it, re-run ENTIRE check |
-| Re-check finds 0 issues | **NOW** commit can proceed |
+| Pre-commit finds 3 blocking issues | Fix all 3, re-run the gates; re-review only the fix |
+| Re-check finds 1 blocking issue | Fix it, re-run the gates; re-review only the fix |
+| Re-check finds 0 blocking issues | **NOW** commit can proceed |
 
-**Partial re-checks are NOT valid. ALL gates must pass in a SINGLE run before commit.**
+**ALL gates must pass in a SINGLE run on the final bytes before commit. Non-blocking findings are recorded ("recorded, not blocking") and do not hold the commit.**
 
 ---
 
@@ -239,7 +239,7 @@ cd packages/core && npm run build:hooks
 
 ## FIX PROTOCOL
 
-### Fix Queue (by severity)
+### Fix Queue (by severity; P0/P1 blocking items first, P2 recorded unless it fails a gate)
 
 | Priority | Definition |
 |----------|------------|
@@ -416,14 +416,14 @@ Before committing, update `session-state/CURRENT.md`:
 
 ---
 
-## AUDIT LOOP (Repeat Until Zero Issues)
+## AUDIT LOOP (Repeat Until Zero BLOCKING Findings)
 
 ```
 ITERATION N:
   1. Run PASS A (Inventory & Mapping)
   2. Run PASS B (Verification & Breakage Hunting)
-  3. IF gaps: Build Fix Queue (P0->P1->P2), apply, run ALL gates, return to Step 1
-  4. IF zero gaps AND all gates pass: Update session state, proceed to COMMIT
+  3. IF blocking findings: Build Fix Queue (P0->P1->P2), apply, run ALL gates, re-review only the fix changes
+  4. IF zero BLOCKING findings AND all gates pass: Update session state, proceed to COMMIT
 ```
 
 ### Stop Conditions (ALL must be true)
@@ -562,7 +562,7 @@ Update `session-state/CURRENT.md` to include `AUTHORIZED_COMMAND: massu-commit`.
 1. Check work to commit: `git status && git diff --stat`
 2. If Plan exists, begin PASS A
 3. If no Plan, audit against CLAUDE.md patterns only
-4. Run full audit loop until ZERO gaps
+4. Run the audit loop until ZERO BLOCKING findings
 5. Run ALL verification gates
 6. Execute AUTO-LEARNING PROTOCOL
 7. Commit only when ALL conditions met
@@ -634,7 +634,7 @@ After committing, append one JSONL line to `.claude/metrics/command-scores.jsonl
 |-------|---------------|
 | `all_gates_passed` | All 10 gates exit 0 |
 | `plan_coverage_100` | Plan coverage gate = 100% (or N/A if no plan) |
-| `zero_gap_single_run` | Final audit run found 0 gaps |
+| `zero_gap_single_run` | Final audit run found 0 BLOCKING findings |
 | `conventional_commit` | Commit message matches type(scope): description |
 
 ```json

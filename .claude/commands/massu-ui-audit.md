@@ -30,9 +30,9 @@ On a non-zero exit the command STOPS immediately and surfaces the upgrade messag
 
 This command is a **loop controller** for UI/UX verification. Your job is to:
 1. Spawn a `massu-plan-auditor` subagent for ONE complete UI audit pass
-2. Parse the structured result (`GAPS_FOUND: N`)
-3. If gaps > 0: fix UI issues, then spawn ANOTHER audit pass
-4. If gaps == 0: UI audit passes
+2. Parse the structured result (`GAPS_FOUND: N`, counting BLOCKING findings)
+3. If BLOCKING gaps > 0: fix them, then spawn ANOTHER pass that covers only what the fix commit changed
+4. If BLOCKING gaps == 0: UI audit passes (record all other findings under "recorded, not blocking")
 
 **The UI audit runs inside Task subagents. This prevents early termination.**
 
@@ -47,10 +47,10 @@ WHILE true:
   # Spawn auditor subagent for ONE complete UI audit pass
   result = Task(subagent_type="massu-plan-auditor", model="opus", prompt="
     UI Audit iteration {iteration}.
-    Execute ONE complete UI/UX audit covering all 10 sections.
+    Execute ONE UI/UX audit covering all 10 sections (iteration 2+: only what the previous fix commit changed).
     Check: pages, navigation, buttons, forms, states, responsiveness,
     accessibility, component consistency, user flows, UX quality.
-    Fix any issues you can. Return the structured result block.
+    Fix BLOCKING issues. Return the structured result block, where GAPS_FOUND counts BLOCKING findings only.
   ")
 
   # Parse structured result
@@ -60,7 +60,7 @@ WHILE true:
   Output: "UI Audit iteration {iteration}: {gaps} issues found"
 
   IF gaps == 0:
-    Output: "UI AUDIT PASSED - Zero issues in iteration {iteration}"
+    Output: "UI AUDIT PASSED - Zero BLOCKING findings in iteration {iteration}"
     BREAK
   ELSE:
     # Fix UI issues, then continue loop
@@ -72,7 +72,7 @@ END WHILE
 
 | Rule | Meaning |
 |------|---------|
-| **NEVER pass audit while issues > 0** | Only zero-issue iteration passes |
+| **NEVER pass audit while BLOCKING findings > 0** | Only a zero-BLOCKING iteration passes |
 | **NEVER ask user "should I continue?"** | The loop is mandatory |
 | **ALWAYS use Task tool for audit passes** | Subagents keep context clean |
 | **Maximum 10 iterations** | If still failing after 10, report to user |
@@ -94,25 +94,25 @@ Execute a thorough UI/UX audit covering accessibility, responsiveness, component
 - **Every action has error handling** - Graceful failures
 - **Mobile-first responsive** - Proper responsive layout classes
 - **Accessibility basics** - Alt text, aria labels, keyboard nav
-- **FIX ALL ISSUES ENCOUNTERED (CR-9)** - If ANY issue is discovered during UI audit - whether from current changes OR pre-existing - fix it immediately. "Not in scope" and "pre-existing" are NEVER valid reasons to skip a fix. When fixing a bug, search entire codebase for same pattern and fix ALL instances.
+- **Fix BLOCKING findings; record the rest** - A finding blocks only if proven by a failing test or planted defect, it breaks a property the change states in writing, and it lies in code the latest change touched. Everything else goes under "recorded, not blocking" (see the blocking rule in `_shared-preamble.md`).
 
 ---
 
-## ZERO-GAP AUDIT LOOP - ENFORCED BY LOOP CONTROLLER
+## COMPLETION BAR - ENFORCED BY LOOP CONTROLLER
 
 **This loop is now STRUCTURALLY ENFORCED by the Loop Controller at the top of this file.**
 
-The Loop Controller spawns `massu-plan-auditor` subagents per iteration and continues until `GAPS_FOUND: 0`. Each iteration is a fresh subagent doing a FULL UI audit across all 10 sections.
+The Loop Controller spawns `massu-plan-auditor` subagents per iteration and continues until `GAPS_FOUND: 0` (GAPS_FOUND counts BLOCKING findings only). The first iteration audits all 10 sections; later iterations cover only what the previous fix commit changed.
 
 ### Loop Mechanics (Reference)
 
 ```
 ITERATION 1: Spawn auditor -> Find N issues -> Fix -> Spawn again
-ITERATION 2: Spawn auditor -> Find M issues -> Fix -> Spawn again
-ITERATION 3: Spawn auditor -> Find 0 issues -> UI AUDIT PASSED
+ITERATION 2: Spawn auditor (fix-commit scope) -> Find M BLOCKING issues -> Fix -> Spawn again
+ITERATION 3: Spawn auditor (fix-commit scope) -> Find 0 BLOCKING issues -> UI AUDIT PASSED
 ```
 
-**Partial re-checks are NOT valid. The ENTIRE UI audit must pass in a SINGLE run.**
+**Re-checks after a fix cover only what the fix commit changed.**
 
 ---
 
@@ -591,7 +591,7 @@ Read '.claude/commands/_shared-references/auto-learning-protocol.md' for the ful
 
 1. Spawn `massu-plan-auditor` subagent (via Task tool) for UI audit iteration 1
    - The auditor runs all 10 sections
-2. Parse `GAPS_FOUND` from the subagent result
+2. Parse `GAPS_FOUND` (BLOCKING findings) from the subagent result
 3. If gaps > 0: fix UI issues, spawn another iteration
 4. If gaps == 0: UI audit passes - output final report
 5. Update session state

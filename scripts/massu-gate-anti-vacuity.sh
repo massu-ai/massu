@@ -51,6 +51,14 @@
 # Usage:
 #   bash scripts/massu-gate-anti-vacuity.sh              # all gates
 #   bash scripts/massu-gate-anti-vacuity.sh --gate pattern-scanner-9--2ead743cf2
+#   bash scripts/massu-gate-anti-vacuity.sh --gates ID1,ID2,...   # exactly these gates, one run
+#
+# Every judged gate also yields exactly ONE machine-readable result line, at column 0, in the
+# Test Anything Protocol's test-line syntax (TAP 14, testanything.org): `ok - <gate-id>` or
+# `not ok - <gate-id>`. Readers (scripts/ops/probe-gate-requires.sh) parse ONLY these lines.
+# Until 2026-12-02 a scanner gate's verdict was printed indented and keyed by its DEFECT name,
+# so a reader keyed on gate ids saw nothing for all 140 of them. The output is not a TAP
+# document (no plan line); only the test-line syntax is borrowed.
 #   bash scripts/massu-gate-anti-vacuity.sh --completeness-only
 #
 set -uo pipefail
@@ -63,11 +71,13 @@ RATCHET="$REPO_ROOT/scripts/lib/symbol-grep-ratchet.json"
 RED=$'\033[0;31m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; NC=$'\033[0m'
 
 ONLY_GATE=""
+ONLY_GATES=""
 LIKE=""
 COMPLETENESS_ONLY=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --gate) ONLY_GATE="${2:-}"; shift 2 ;;
+    --gates) ONLY_GATES="${2:?--gates needs a comma-separated id list}"; shift 2 ;;
     --like) LIKE="${2:-}"; shift 2 ;;
     --completeness-only) COMPLETENESS_ONLY=1; shift ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
@@ -418,24 +428,28 @@ GATE_IDS=$(python3 -c '
 import json,sys
 reg=json.load(open(sys.argv[1]))
 only=sys.argv[2]; like=sys.argv[3]
+many={x for x in sys.argv[4].split(",") if x}
 for g in reg["gates"]:
     if g.get("kind","shell-failpoint") != "shell-failpoint": continue  # guard kinds run in their own real-tree phase
     if only and g["id"]!=only: continue
+    if many and g["id"] not in many: continue
     if like and like not in g["id"]: continue
     print(g["id"])
-' "$REGISTRY" "$ONLY_GATE" "$LIKE")
+' "$REGISTRY" "$ONLY_GATE" "$LIKE" "$ONLY_GATES")
 
 # Guard-kind gates (vitest-guard / shell-gate-script / eslint) run in the real-tree phase below.
 GUARD_GATE_IDS=$(python3 -c '
 import json,sys
 reg=json.load(open(sys.argv[1]))
 only=sys.argv[2]; like=sys.argv[3]
+many={x for x in sys.argv[4].split(",") if x}
 for g in reg["gates"]:
     if g.get("kind","shell-failpoint") == "shell-failpoint": continue
     if only and g["id"]!=only: continue
+    if many and g["id"] not in many: continue
     if like and like not in g["id"]: continue
     print(g["id"])
-' "$REGISTRY" "$ONLY_GATE" "$LIKE")
+' "$REGISTRY" "$ONLY_GATE" "$LIKE" "$ONLY_GATES")
 
 if [ -z "$GATE_IDS" ] && [ -z "$GUARD_GATE_IDS" ]; then
   echo "${RED}FATAL${NC}: no gates selected — refusing to exit 0 on an empty run." >&2
@@ -793,20 +807,24 @@ while IFS= read -r gid; do
   if [ -s "$RF" ]; then
     # Pre-rejected gate (stale / already-red / no-defect): body already written with __VERDICT__.
     grep -v '^__VERDICT__' "$RF"
-    if grep -q '^__VERDICT__ FAIL' "$RF"; then FAILURES=$((FAILURES + 1)); fi
+    if grep -q '^__VERDICT__ FAIL' "$RF"; then FAILURES=$((FAILURES + 1)); echo "not ok - $gid"
+    elif grep -q '^__VERDICT__ OK' "$RF"; then echo "ok - $gid"
+    else echo "not ok - $gid"; fi
     echo
     continue
   fi
   # Gate with defect jobs: header + each defect result in index order (0,1,2,...).
   [ -f "$RF.header" ] && cat "$RF.header"
-  di=0
+  di=0; gate_ok=1
   while [ -f "$RESDIR/$gid.d$di" ]; do
     out="$RESDIR/$gid.d$di"
     grep -v '^__V__' "$out"
-    if grep -q '^__V__ OK' "$out"; then PROVEN=$((PROVEN + 1)); fi
+    if grep -q '^__V__ OK' "$out"; then PROVEN=$((PROVEN + 1)); else gate_ok=0; fi
     if grep -q '^__V__ FAIL' "$out"; then FAILURES=$((FAILURES + 1)); fi
     di=$((di + 1))
   done
+  # A gate with no defect result at all was not judged: never `ok`.
+  if [ "$di" -gt 0 ] && [ "$gate_ok" -eq 1 ]; then echo "ok - $gid"; else echo "not ok - $gid"; fi
   echo
 done < "$GATE_ORDER"
 
@@ -860,6 +878,7 @@ if [ -n "$GUARD_GATE_IDS" ]; then
     gout="$(python3 "$GUARD_EXEC" --registry "$REGISTRY" --repo-root "$REPO_ROOT" --gate "$gid" 2>&1)"
     gec=$?
     printf '%s\n' "$gout"
+    if [ "$gec" -eq 0 ]; then echo "ok - $gid"; else echo "not ok - $gid"; fi
     if [ "$gec" -eq 0 ]; then
       PROVEN=$((PROVEN + 1))
     elif [ "$gec" -eq 2 ]; then

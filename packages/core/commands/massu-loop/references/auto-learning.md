@@ -6,7 +6,7 @@
 
 ## POST-BUILD REFLECTION + MANDATORY MEMORY PERSIST (CR-38)
 
-After verification passes with zero gaps, capture accumulated implementation knowledge before it's lost to context compression. Answer these questions:
+After verification passes with zero BLOCKING findings, capture accumulated implementation knowledge before it's lost to context compression. Answer these questions:
 
 1. **"Now that I've built this, what would I have done differently?"**
    - Architectural choices that caused friction
@@ -36,7 +36,7 @@ After verification passes with zero gaps, capture accumulated implementation kno
 
 ## AUTO-LEARNING PROTOCOL (MANDATORY after every loop completion)
 
-After Loop Completes (Zero Gaps):
+After Loop Completes (Zero BLOCKING Findings):
 
 - **Persist Phase 2.1 reflections**: EVERY insight from Post-Build Reflection MUST be written to `memory/MEMORY.md` or a topic file -- failed approaches, tool gotchas, unexpected behavior, "what I'd do differently". This is NOT optional. If Phase 2.1 produced reflections that aren't in memory files, this protocol is INCOMPLETE.
 - **Ingest fixes into massu memory**: `massu_memory_ingest` with type "bugfix"/"pattern", description "[Wrong] -> [Fixed]", files, importance (5=security, 3=build, 2=cosmetic)

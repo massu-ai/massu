@@ -22,7 +22,7 @@ Identify and remove dead code across the codebase: unused imports, orphaned file
 - **Never delete without verifying zero references** — grep before every removal
 - **Run tests after each category** — a passing baseline MUST be maintained
 - **Revert on regression** — if a batch breaks tests, revert before continuing
-- **FIX ALL ISSUES ENCOUNTERED (CR-9)** — pre-existing issues found during cleanup MUST be fixed
+- **Fix BLOCKING findings; record the rest** — issues found during cleanup that break a stated property in code this change touched are fixed; everything else is listed under "recorded, not blocking" (see the blocking rule in `_shared-preamble.md`)
 - **No config or public API removals** — scope only to internal dead code
 - **Proof > reasoning. Commands > assumptions.**
 

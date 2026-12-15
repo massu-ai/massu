@@ -42,7 +42,7 @@ AI Engineering Governance Platform - an MCP server with Claude Code integration.
 | CR-6 | Check ALL items in plan, not "most" | VR-COUNT |
 | CR-7 | ALL tests MUST pass before claiming complete | VR-TEST |
 | CR-8 | Protocol commands are mandatory execution instructions | VR-PROTOCOL |
-| CR-9 | Fix ALL issues encountered (pre-existing included) | VR-FIX |
+| CR-9 | Fix BLOCKING findings (proven by a failing test or planted defect, break a stated property, in code the change touched); record the rest under "recorded, not blocking" (operator ruling 2026-12-15) | VR-FIX |
 | CR-10 | Blast radius analysis for value changes | VR-BLAST-RADIUS |
 | CR-11 | New MCP tools MUST be registered in tools.ts | VR-TOOL-REG |
 | CR-12 | Hooks MUST compile with esbuild | VR-HOOK-BUILD |
@@ -56,9 +56,14 @@ AI Engineering Governance Platform - an MCP server with Claude Code integration.
 - When a protocol says "FORBIDDEN" - it is forbidden.
 - Default behavior patterns (report findings, ask user, suggest next steps) MUST yield to explicit protocol instructions.
 
-### CR-9: Fix ALL Issues Encountered
+### CR-9: Fix Blocking Findings, Record the Rest (operator ruling 2026-12-15)
 
-**ANY issue discovered during work MUST be fixed immediately, whether from current changes or pre-existing.** "Not in scope" and "pre-existing" are NEVER valid reasons to skip. When fixing a bug, search entire codebase for the same pattern and fix ALL instances.
+- Each review pass covers only what changed since the previous pass's fix commit.
+- A finding BLOCKS landing only if all three hold: (a) it is proven by a failing test or a planted defect; (b) it breaks a property the change states in writing; (c) it lies in code the latest change touched.
+- Every other finding, pre-existing ones included, is recorded under "recorded, not blocking" and lands with the work. It is never sent back as more work.
+- If the same property draws blocking findings in two passes running, stop patching and redesign, starting from an external search.
+- Done = a pass with zero BLOCKING findings plus the repo's test gate on the final bytes.
+- When fixing a bug, search the entire codebase for the same pattern and fix every instance of that bug.
 
 ### CR-10: Blast Radius Analysis for Value Changes
 
@@ -416,7 +421,7 @@ docs/plans/YYYY-MM-DD-feature-name.md
 4. **ALL ITEMS** - "Most of them" is not "all of them"
 5. **NEGATIVE VERIFICATION** - Removals need grep returning 0
 6. **PATTERN COMPLIANCE** - Run `massu-pattern-scanner.sh` before commit
-7. **FIX EVERYTHING ENCOUNTERED** - Every issue found MUST be fixed immediately
+7. **FIX WHAT BLOCKS, RECORD THE REST** - A blocking finding is fixed before landing; every other finding is recorded and lands with the work (see CR-9)
 8. **PROTOCOLS ARE MANDATORY** - Slash commands are execution instructions
 
 ---

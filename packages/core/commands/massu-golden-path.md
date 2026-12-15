@@ -5,7 +5,7 @@ allowed-tools: Bash(*), Read(*), Write(*), Edit(*), Grep(*), Glob(*), Task(*), m
 ---
 name: massu-golden-path
 
-> **Shared rules apply.** Read `.claude/commands/_shared-preamble.md` before proceeding. CR-9 enforced.
+> **Shared rules apply.** Read `.claude/commands/_shared-preamble.md` before proceeding. The blocking rule there governs completion.
 
 # Massu Golden Path: Requirements to Production Push
 
@@ -24,7 +24,7 @@ This command has FULL FEATURE PARITY with the individual commands it replaces:
 - **Complete workflow (CR-11)** -- ALL phases must execute, no skipping. 100% plan coverage required
 - **Zero failures** -- Each phase gate must pass before proceeding
 - **Proof required (CR-1)** -- VR-* output pasted, not summarized. "I verified" without output = invalid
-- **FIX ALL ISSUES AT ALL SEVERITY LEVELS (CR-9 + CR-45)** -- Whether from current changes or pre-existing. CRITICAL, HIGH, MEDIUM, LOW — ALL get fixed. No severity is exempt. This applies to security findings, gap analysis, enhancement analysis, code review, simplification, and every other review phase
+- **FIX BLOCKING FINDINGS; RECORD THE REST** -- See the blocking rule in `_shared-preamble.md`: a finding blocks landing only if it is proven by a failing test or planted defect, breaks a property the change states in writing, and lies in code the latest change touched. Everything else is recorded under "recorded, not blocking" and lands with the work. Findings are still classified by severity. This applies to security findings, gap analysis, enhancement analysis, code review, simplification, and every other review phase
 - **MEMORY IS MANDATORY (CR-38)** -- Persist ALL learnings before session ends
 - **Stagnation bail-out (CR-37)** -- If same item fails 3+ times, replan instead of grinding
 
@@ -73,7 +73,7 @@ After receiving approval, immediately continue. Do NOT ask "shall I continue?" -
 | 1 | Plan Creation & Audit | Research, plan generation, audit loop | PLAN APPROVAL |
 | 2 | Implementation | Item loop, multi-perspective review, verification audit, browser testing | NEW PATTERN (if needed) |
 | 2-COMP | Competitive Implementation | Spawn N agents with bias presets, score, select winner (`--competitive` only) | WINNER SELECTION |
-| 2.5 | Gap & Enhancement Analysis | Find+fix gaps, UX issues, security, pattern compliance; loop until zero | -- |
+| 2.5 | Gap & Enhancement Analysis | Find+fix gaps, UX issues, security, pattern compliance; loop until a pass has zero BLOCKING findings | -- |
 | 3 | Simplification | Pattern scanner, parallel semantic review, apply findings | -- |
 | 4 | Pre-Commit Verification | Verification gates, quality scoring | COMMIT APPROVAL |
 | 5 | Push Verification | Push verification checks, CI monitoring | PUSH APPROVAL |
@@ -133,10 +133,10 @@ Read `references/phase-2-implementation.md` for full details.
 
 Read `references/phase-2.5-gap-analyzer.md` for full details.
 
-**Summary**: After implementation completes, run a continuous gap and enhancement analysis loop. A subagent analyzes all changed files across **7 categories** (functional gaps, UX gaps, data integrity, security, pattern compliance, enhancements, **sprint-contract compliance**). **VR-VISUAL uses weighted 4-dimension scoring (threshold >= 3.0)** — see `references/vr-visual-calibration.md` for the 5/3/1 calibration examples. Every gap/enhancement found is fixed immediately. The loop re-runs until a full pass discovers ZERO gaps. Max 10 iterations. Skippable only for documentation-only changes or explicit user request.
+**Summary**: After implementation completes, run a continuous gap and enhancement analysis loop. A subagent analyzes all changed files across **7 categories** (functional gaps, UX gaps, data integrity, security, pattern compliance, enhancements, **sprint-contract compliance**). **VR-VISUAL uses weighted 4-dimension scoring (threshold >= 3.0)** — see `references/vr-visual-calibration.md` for the 5/3/1 calibration examples. Every gap/enhancement found is fixed immediately. Each re-run covers only what the previous fix commit changed, and the loop ends at a pass with zero BLOCKING findings (see the blocking rule in `_shared-preamble.md`); non-blocking findings are recorded, not sent back as more work. Max 10 iterations. Skippable only for documentation-only changes or explicit user request.
 
 > **The 7th category and VR-VISUAL's scoring were deleted by `8fff05d` and restored 2026-07-14.**
-> Without the sprint-contract category, the loop could report ZERO gaps while the work missed the
+> Without the sprint-contract category, the loop could report zero BLOCKING findings while the work missed the
 > definition of done it was built against. Without the weighted scoring, VR-VISUAL was a
 > pass/fail vibe check with a calibration file nobody read.
 
@@ -146,7 +146,7 @@ Read `references/phase-2.5-gap-analyzer.md` for full details.
 
 Read `references/phase-3-simplify.md` for full details.
 
-**Summary**: Fast gate (pattern scanner), then 3 parallel semantic review agents (efficiency, reuse, pattern compliance). Apply ALL findings sorted by severity. Re-run pattern scanner.
+**Summary**: Fast gate (pattern scanner), then 3 parallel semantic review agents (efficiency, reuse, pattern compliance). Apply BLOCKING findings (sorted by severity); record the rest as "recorded, not blocking". Re-run pattern scanner.
 
 ---
 
@@ -155,7 +155,7 @@ Read `references/phase-3-simplify.md` for full details.
 Read `references/phase-3.5-security-audit.md` for full details.
 
 **Summary**: A full adversarial security audit loop against EVERY file changed in this run —
-parallel red-team agents, iterating until the audit converges to ZERO findings. It runs AFTER
+parallel red-team agents, iterating until a pass has zero BLOCKING findings (see the blocking rule in `_shared-preamble.md`). It runs AFTER
 simplification (so it audits the final, cleaned-up code) and BEFORE pre-commit verification (so
 every security fix is caught by the Phase 4 gates).
 
@@ -243,9 +243,9 @@ This skill is a folder. The following files are available for reference:
 | `references/sprint-contract-protocol.md` | Sprint contract template, quality bar, negotiation rules, skip conditions | Phase 2A.5 — agreeing definition-of-done before implementing |
 | `references/qa-evaluator-spec.md` | Adversarial QA evaluator: 4 dimensions, anti-leniency rules, known failure patterns | Phase 2C — QA evaluation (UI plans only) |
 | `references/vr-visual-calibration.md` | Score 5/3/1 calibration examples for VR-VISUAL weighted dimensions | Calibrating VR-VISUAL scoring in Phase 2.5 |
-| `references/phase-2.5-gap-analyzer.md` | Gap/enhancement analysis loop, 7 categories (incl. sprint-contract compliance), fix-and-repass until zero | After implementation, before simplification |
+| `references/phase-2.5-gap-analyzer.md` | Gap/enhancement analysis loop, 7 categories (incl. sprint-contract compliance), fix-and-repass until zero BLOCKING findings | After implementation, before simplification |
 | `references/phase-3-simplify.md` | Pattern scanner fast gate, dead code detection, parallel semantic review agents | Running simplification after implementation |
-| `references/phase-3.5-security-audit.md` | Adversarial red-team security audit loop over every changed file, iterating to ZERO findings | Phase 3.5 — after simplification, before pre-commit. NEVER skipped |
+| `references/phase-3.5-security-audit.md` | Adversarial red-team security audit loop over every changed file, iterating to zero BLOCKING findings | Phase 3.5 — after simplification, before pre-commit. NEVER skipped |
 | `references/phase-4-commit.md` | Auto-verification gates, quality scoring, commit format | Preparing a commit |
 | `references/phase-5-push.md` | Pre-flight, 4-tier push verification, regression detection | Preparing to push to remote |
 | `references/phase-5.5-production-verify.md` | Deployment landed, runtime logs clean, feature exercised against production with real data | Phase 5.5 — after push, before calling it done |
@@ -298,7 +298,7 @@ AUTHORIZED_COMMAND: massu-golden-path
 3. **Phase 1**: Plan creation & audit -> **PAUSE: Plan Approval**
 4. **Phase 2**: Implementation with verification loops + browser verification (UI changes)
 4a. **Phase 2-COMP**: Competitive implementation (if --competitive) -> **PAUSE: Winner Selection**
-5. **Phase 2.5**: Gap & enhancement analysis loop (until zero gaps)
+5. **Phase 2.5**: Gap & enhancement analysis loop (until a pass has zero BLOCKING findings)
 6. **Phase 3**: Simplification (efficiency, reuse, patterns)
 7. **Phase 4**: Pre-commit verification -> **PAUSE: Commit Approval**
 8. **Phase 5**: Push verification -> **PAUSE: Push Approval**

@@ -14,22 +14,22 @@ This command is a **loop controller** for implementation + verification. Your jo
 1. Extract plan items and implement them
 2. After implementation, spawn a `general-purpose` subagent for verification
 3. Parse the structured result (`GAPS_DISCOVERED: N`)
-4. If gaps discovered > 0: fix gaps, then spawn ANOTHER FRESH auditor pass
-5. Only when a COMPLETE FRESH PASS discovers ZERO gaps can you declare complete
+4. If BLOCKING gaps discovered > 0: fix them, then spawn ANOTHER auditor pass covering only what the fix commit changed
+5. Only when a pass discovers ZERO BLOCKING findings (plus the repo's test gate on the final bytes) can you declare complete. See the blocking rule in `_shared-preamble.md`; non-blocking findings are recorded under "recorded, not blocking" and never sent back as more work. If the same property draws blocking findings in two passes running, stop patching and redesign, starting from an external search
 
 **The verification audit runs inside Task subagents. This prevents early termination.**
 
 ### CRITICAL: GAPS_DISCOVERED Semantics (Incident #19)
 
-**`GAPS_DISCOVERED` = total gaps FOUND during the pass, REGARDLESS of whether they were also fixed.**
+**`GAPS_DISCOVERED` = total BLOCKING gaps FOUND during the pass, REGARDLESS of whether they were also fixed.** Non-blocking findings are listed separately as recorded, not blocking, and are not counted.
 
 | Scenario | GAPS_DISCOVERED | Loop Action |
 |----------|----------------|-------------|
-| Pass finds 0 gaps | 0 | **EXIT** - verification complete |
-| Pass finds 5 gaps, fixes all 5 | **5** (NOT 0) | **CONTINUE** - must re-verify |
-| Pass finds 3 gaps, fixes 1, 2 need controller | **3** | **CONTINUE** - fix remaining, re-verify |
+| Pass finds 0 blocking gaps | 0 | **EXIT** - verification complete |
+| Pass finds 5 blocking gaps, fixes all 5 | **5** (NOT 0) | **CONTINUE** - re-verify what the fix commit changed |
+| Pass finds 3 blocking gaps, fixes 1, 2 need controller | **3** | **CONTINUE** - fix remaining, re-verify what changed |
 
-**THE RULE**: A clean pass means zero gaps DISCOVERED from the start. Fixing gaps during a pass does NOT make it a clean pass. The fixes themselves could introduce new issues. Only a fresh pass starting clean and finding nothing proves correctness.
+**THE RULE**: A zero-blocking pass means zero BLOCKING gaps DISCOVERED from the start. Fixing gaps during a pass does NOT make it a zero-blocking pass. The fix commit gets its own pass, which covers only what that commit changed.
 
 ### Agent Result Persistence
 
@@ -112,9 +112,9 @@ pattern_result = Task(subagent_type="massu-pattern-reviewer", model="sonnet", pr
   with fields {plan_token, reviewer_type:'pattern', timestamp, gaps_discovered, gaps_fixed, findings:[]}
 ")
 
-# Parse results and fix ALL findings at ALL severity levels (CR-45)
-# CRITICAL, HIGH, MEDIUM, LOW — all get fixed before proceeding
-# No severity is exempt — "clean pass" means ZERO findings
+# Parse results and fix BLOCKING findings (see the blocking rule in _shared-preamble.md)
+# Severity still classifies findings; a finding blocks only if it meets the three blocking conditions
+# Everything else is recorded under "recorded, not blocking" and lands with the work
 
 # Phase 2: VERIFY (audit loop - STRUCTURAL)
 WHILE true:
@@ -159,11 +159,12 @@ WHILE true:
     - VR-TYPE, VR-TEST, VR-TOOL-REG, VR-HOOK-BUILD, VR-CONFIG, VR-PATTERN
 
     CRITICAL INSTRUCTION FOR GAPS_DISCOVERED:
-    Report GAPS_DISCOVERED as the total number of gaps you FOUND during this pass,
-    EVEN IF you also fixed them. Finding 5 gaps and fixing all 5 = GAPS_DISCOVERED: 5.
-    A clean pass that finds nothing wrong from the start = GAPS_DISCOVERED: 0.
+    Report GAPS_DISCOVERED as the total number of BLOCKING gaps you FOUND during this pass,
+    EVEN IF you also fixed them. Finding 5 blocking gaps and fixing all 5 = GAPS_DISCOVERED: 5.
+    A pass that finds no blocking gap from the start = GAPS_DISCOVERED: 0.
+    List non-blocking findings separately as 'recorded, not blocking'.
     Do NOT report 0 just because you fixed everything. The loop controller needs to know
-    whether this was a clean pass (found nothing) or a dirty pass (found and fixed things).
+    whether this pass found nothing blocking or found and fixed blocking things.
 
     Return the structured result block:
     ---STRUCTURED-RESULT---
@@ -182,13 +183,13 @@ WHILE true:
   gaps = parse GAPS_DISCOVERED from result
 
   # Report iteration to user
-  Output: "Verification iteration {iteration}: {gaps} gaps discovered"
+  Output: "Verification iteration {iteration}: {gaps} blocking gaps discovered"
 
   IF gaps == 0:
-    Output: "ALL GATES PASSED - Clean pass with zero gaps discovered in iteration {iteration}"
+    Output: "ALL GATES PASSED - Zero BLOCKING findings discovered in iteration {iteration}"
     BREAK
   ELSE:
-    Output: "{gaps} gaps discovered in iteration {iteration}, starting fresh re-verification..."
+    Output: "{gaps} blocking gaps discovered in iteration {iteration}, re-verifying what the fix commit changed..."
     # Fix code-level gaps the auditor identified but couldn't fix
     # Then continue the loop for re-verification
     CONTINUE
@@ -213,10 +214,10 @@ bash scripts/massu-loop-completion-gate.sh "${PLAN_TOKEN}" || {
 
 | Rule | Meaning |
 |------|---------|
-| **NEVER output a final verdict while gaps discovered > 0** | Only a CLEAN zero-gap-from-start iteration produces the final report |
-| **NEVER treat "found and fixed" as zero gaps** | Fixing during a pass still means gaps were discovered |
+| **NEVER output a final verdict while blocking gaps discovered > 0** | Only a zero-BLOCKING-from-start iteration produces the final report |
+| **NEVER treat "found and fixed" as zero blocking gaps** | Fixing during a pass still means blocking gaps were discovered |
 | **NEVER ask user "should I continue?"** | The loop is mandatory - just execute it |
-| **NEVER stop after fixing gaps** | Fixing gaps requires a FRESH re-audit to verify the fixes |
+| **NEVER stop after fixing gaps** | Fixing gaps requires a re-pass over what the fix commit changed |
 | **ALWAYS use Task tool for verification passes** | Subagents keep context clean |
 | **ALWAYS parse GAPS_DISCOVERED from result** | This is the loop control variable (DISCOVERED, not REMAINING) |
 | **Maximum 10 iterations** | If still failing after 10, report to user with remaining gaps |

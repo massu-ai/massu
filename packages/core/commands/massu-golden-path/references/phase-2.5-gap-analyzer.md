@@ -12,7 +12,7 @@
 
 After implementation (Phase 2) completes successfully, run a continuous gap and enhancement analysis loop. This phase catches everything implementation missed: incomplete features, missing edge cases, UX gaps, untested paths, accessibility issues, and enhancement opportunities.
 
-**This phase loops until a FULL PASS discovers ZERO gaps/enhancements.**
+**This phase loops until a pass has zero BLOCKING findings (see the blocking rule in `_shared-preamble.md`). Each re-pass covers only what the previous fix commit changed.**
 
 ---
 
@@ -84,14 +84,14 @@ WHILE iteration < MAX_ITERATIONS:
     - Accessibility (aria-labels, alt text, focus management)
 
     FOR EACH FINDING:
-    1. Classify: GAP (must fix) or ENHANCEMENT (should fix)
+    1. Classify: GAP or ENHANCEMENT
     2. Severity: P0 (broken) / P1 (incorrect) / P2 (polish)
-    3. Fix it immediately
-    4. Verify the fix
+    3. BLOCKING (proven by a failing test or planted defect, breaks a property the change states in writing, lies in code the latest change touched): fix it and verify the fix
+    4. Otherwise: record it under 'recorded, not blocking'; do not send it back as more work
 
     RETURN STRUCTURED RESULT:
     ```
-    GAPS_DISCOVERED: [N]
+    GAPS_DISCOVERED: [N]   (count of BLOCKING findings)
     ENHANCEMENTS_APPLIED: [N]
     ITEMS_FIXED: [N]
 
@@ -104,14 +104,14 @@ WHILE iteration < MAX_ITERATIONS:
   gaps = parse GAPS_DISCOVERED from result
 
   IF gaps == 0:
-    Output: "Gap analysis clean in iteration {iteration} -- zero gaps found"
+    Output: "Gap analysis clean in iteration {iteration} -- zero BLOCKING findings"
     BREAK
   ELSE:
-    Output: "Iteration {iteration}: {gaps} gaps found and fixed, re-analyzing..."
+    Output: "Iteration {iteration}: {gaps} blocking findings found and fixed, re-analyzing the fix commit's changes..."
     CONTINUE
 
 IF iteration == MAX_ITERATIONS AND gaps > 0:
-  Output: "WARNING: Gap analyzer did not converge after {MAX_ITERATIONS} iterations. {gaps} gaps remain."
+  Output: "WARNING: Gap analyzer did not converge after {MAX_ITERATIONS} iterations. {gaps} blocking findings remain."
 ```
 
 ---
@@ -121,9 +121,9 @@ IF iteration == MAX_ITERATIONS AND gaps > 0:
 | Rule | Meaning |
 |------|---------|
 | **Fix during analysis** | The analyzer fixes gaps as it finds them, not just reports |
-| **Full re-pass required** | After fixes, a fresh pass must find ZERO to exit |
+| **Re-pass required** | After fixes, a pass over what the fix commit changed must find zero BLOCKING findings to exit |
 | **P0 gaps block** | Any P0 gap that can't be fixed stops the golden path |
-| **Enhancements are mandatory** | Enhancements found MUST be applied (this is golden path, not quick fix) |
+| **Non-blocking enhancements are recorded** | Enhancements that are not BLOCKING are listed under "recorded, not blocking" and land with the work |
 | **Pattern scanner gates** | `bash scripts/massu-pattern-scanner.sh` must exit 0 after each iteration |
 | **No new files without reason** | Don't create helper files that aren't needed |
 

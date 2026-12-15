@@ -320,27 +320,28 @@ If verification protocol is violated:
 
 ---
 
-## Fix ALL Issues Encountered (CR-9)
+## Fixing Findings: What Blocks Landing (CR-9, operator ruling 2026-12-15)
 
-**ALL issues encountered MUST be fixed with enterprise-grade, permanent solutions - pre-existing or not.**
+**A finding is fixed in the change only when it is BLOCKING.** See the blocking rule in `.claude/commands/_shared-preamble.md`.
 
-**The Law:**
-- NEVER skip issues because they are "pre-existing" or "out of scope"
-- NEVER defer issues to "later" or "another session"
-- NEVER use workarounds when proper fixes are possible
-- ALL issues in the codebase are our responsibility
+**The Rule:**
+- Each review pass covers only what changed since the previous pass's fix commit.
+- A finding BLOCKS landing only if all three hold: (a) it is proven by a failing test or a planted defect; (b) it breaks a property the change states in writing; (c) it lies in code the latest change touched.
+- Every other finding is recorded (PR body / report, under "recorded, not blocking") and lands with the work. It is never sent back as more work.
+- If the same property draws blocking findings in two passes running, stop patching and redesign, starting from an external search.
+- Done = a pass with zero BLOCKING findings plus the repo's test gate on the final bytes.
 
-**Enterprise-Grade Standard:**
+**Fix Standard (for the findings that do block):**
 - Every fix must be permanent, not a workaround
 - Every fix must be production-ready
 - Every fix must follow established patterns
 - Every fix must include proper verification
 
 **Verification (VR-FIX):**
-After any verification run, if issues found:
-1. Fix ALL issues
-2. Re-run verification
-3. Repeat until 0 issues
+After any verification run, if BLOCKING findings are found:
+1. Fix the BLOCKING findings
+2. Re-run verification on only what the fix commit changed
+3. Stop when a pass returns zero BLOCKING findings and the test gate passes on the final bytes
 
 ---
 

@@ -153,6 +153,21 @@ def vitest_root(repo, test):
         d = os.path.dirname(d)
 
 
+def require_plant_targets(repo, plant):
+    """Raise PlantTargetAbsent for the first missing `replace` target, BEFORE anything runs.
+
+    A missing target makes the proof unmeasurable, and it usually makes the subject fail too
+    (a withdrawn build artifact). The green-first check used to run first, so a missing build
+    was reported as "BASELINE: test is RED" with exit 1, the wording for a broken guard, when
+    it is exit 2, "rebuild". Asking whether the proof CAN run comes before asking whether the
+    subject is green. Found by live-fire-reddening-proof-guard.sh case 4b on CI, 2026-11-28."""
+    for op in (plant if isinstance(plant, list) else [plant]):
+        if "write" in op or "delete" in op:
+            continue
+        if not os.path.exists(os.path.join(repo, op["path"])):
+            raise PlantTargetAbsent(op["path"])
+
+
 def baseline_green(gid, subject, what):
     """The one clean-code check every plant recipe runs BEFORE planting (X-7; StrykerJS's
     initial test run is the same idea). A proof against a subject that already fails proves
@@ -228,6 +243,7 @@ def run(reg_path, repo, gid):
                 artifact = g.get("artifact")
                 if artifact and not os.path.exists(os.path.join(repo, artifact)):
                     print(f"FAIL [{gid}] dist artifact missing after build: {artifact}", file=sys.stderr); return 1
+            require_plant_targets(repo, g["plant"])
             # X-7: the clean-code check runs for EVERY plant recipe (it ran only for dist-artifact
             # until 2026-11-28, so 305 source-plant proofs could "go RED" on a test that was already red).
             if not baseline_green(gid, vitest, "test"):
@@ -279,6 +295,7 @@ def run(reg_path, repo, gid):
         # ── shell-gate-script with an external plant (plant → run script → assert RED → restore) ──
         if kind == "shell-gate-script" and recipe == "plant":
             script = g["path"]
+            require_plant_targets(repo, g["plant"])
             if not baseline_green(gid, lambda: sh(["bash", script], repo), "script"):
                 return 1
             changed = apply_plant(repo, g["plant"], snap)

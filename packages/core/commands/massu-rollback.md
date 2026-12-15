@@ -37,9 +37,9 @@ Safely **rollback code and/or database changes** with state preservation, impact
 
 ---
 
-## ZERO-GAP AUDIT LOOP
+## COMPLETION BAR
 
-**Rollback does NOT complete until a SINGLE COMPLETE VERIFICATION finds ZERO issues.**
+**Rollback does NOT complete until a verification pass finds zero BLOCKING findings and the test gate passes on the final bytes (see the blocking rule in `_shared-preamble.md`).**
 
 ### The Rule
 
@@ -47,11 +47,11 @@ Safely **rollback code and/or database changes** with state preservation, impact
 ROLLBACK VERIFICATION LOOP:
   1. Apply rollback
   2. Run ALL verification checks (build, types, tests, DB)
-  3. Count issues found
-  4. IF issues > 0:
-       - Address issues
-       - Re-run ENTIRE verification from Step 2
-  5. IF issues == 0:
+  3. Count BLOCKING findings
+  4. IF BLOCKING findings > 0:
+       - Address them
+       - Re-run only the checks the fix commit could affect
+  5. IF BLOCKING findings == 0:
        - ROLLBACK VERIFIED
        - System stable
 ```
@@ -60,11 +60,11 @@ ROLLBACK VERIFICATION LOOP:
 
 | Scenario | Action |
 |----------|--------|
-| Rollback causes build failure | Fix it, re-verify ENTIRELY |
-| Re-verify finds DB inconsistency | Fix it, re-verify ENTIRELY |
-| Re-verify finds 0 issues | **NOW** rollback complete |
+| Rollback causes build failure | Fix it, re-verify what the fix changed |
+| Re-verify finds DB inconsistency | Fix it, re-verify what the fix changed |
+| Re-verify finds 0 BLOCKING findings | **NOW** rollback complete |
 
-**Partial verification is NOT valid. ALL checks must pass in a SINGLE run after rollback.**
+**Each re-verification covers only what the previous fix commit changed.**
 
 ---
 

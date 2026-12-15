@@ -14,19 +14,14 @@
 
 ---
 
-## ZERO-TOLERANCE: FIX ALL ISSUES AT ALL SEVERITY LEVELS (CR-45)
+## BLOCKING RULE: HOW A REVIEW DECIDES WHETHER WORK CAN LAND (operator ruling 2026-12-15, replaces CR-45)
 
-**Every issue discovered during any command — security, design, gaps, enhancements, accessibility, performance, UX, architecture — MUST be fixed regardless of severity.** CRITICAL, HIGH, MEDIUM, LOW: all get fixed. No severity is exempt. No deferring. No "document and proceed." No "user decides." If the command finds it, the command fixes it.
-
-This applies universally to:
-- Security audits (CRITICAL through LOW — all fixed)
-- Gap & enhancement analysis (all gaps AND all enhancements — implemented)
-- Code reviews (all findings — fixed before completion)
-- Simplification (all efficiency/reuse/pattern findings — applied)
-- Multi-perspective reviews (security, architecture, UX — all findings fixed)
-- Any other review, audit, or analysis phase
-
-**"Clean pass" means ZERO findings at ALL severity levels.** Declaring completion with unfixed LOW/MEDIUM findings is a protocol violation.
+- Each review pass covers only what changed since the previous pass's fix commit.
+- A finding BLOCKS landing only if all three hold: (a) it is proven by a failing test or a planted defect; (b) it breaks a property the change states in writing; (c) it lies in code the latest change touched.
+- Every other finding is recorded (PR body / report, under "recorded, not blocking") and lands with the work. It is never sent back as more work.
+- If the same property draws blocking findings in two passes running, stop patching and redesign, starting from an external search.
+- Done = a pass with zero BLOCKING findings plus the repo's test gate on the final bytes.
+- Never instruct "review/loop/fix until findings reach zero at any severity" unless the operator explicitly asks.
 
 ---
 

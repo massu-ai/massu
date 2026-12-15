@@ -14,7 +14,7 @@ All CR rules with verification types and reference links.
 | CR-6 | Read plan file, not memory | Plan file open | [protocols/plan-implementation.md](../protocols/plan-implementation.md) |
 | CR-7 | Check ALL items in plan, not "most" | VR-COUNT | [protocols/plan-implementation.md](../protocols/plan-implementation.md) |
 | CR-8 | Created components MUST be rendered | VR-RENDER | Incident records |
-| CR-9 | Fix ALL issues encountered, whether from current changes or pre-existing | VR-FIX-ALL | Incident records |
+| CR-9 | Fix BLOCKING findings (proven, breaks a written property, in touched code); record the rest as "recorded, not blocking" | VR-FIX-BLOCKING | Incident records |
 | CR-10 | Plan document MUST have completion status | VR-PLAN-STATUS | [protocols/plan-implementation.md](../protocols/plan-implementation.md) |
 | CR-11 | NEVER stop loop until 100% plan coverage | VR-PLAN-COVERAGE | Implementation loop protocol |
 | CR-12 | After compaction, NEVER escalate beyond AUTHORIZED_COMMAND | VR-PROTOCOL | [protocols/recovery.md](../protocols/recovery.md) |
@@ -22,7 +22,7 @@ All CR rules with verification types and reference links.
 | CR-14 | ALL solutions MUST be enterprise-grade | Design review | [protocols/verification.md](../protocols/verification.md) |
 | CR-15 | Edge Runtime files MUST NOT import Node.js deps | VR-EDGE | [patterns/build-patterns.md](../patterns/build-patterns.md) |
 | CR-16 | Native/heavy packages MUST be externalized | VR-EXTERN | [patterns/build-patterns.md](../patterns/build-patterns.md) |
-| CR-17 | ALWAYS fix ALL issues encountered | VR-FIX | [protocols/verification.md](../protocols/verification.md) |
+| CR-17 | ALWAYS fix BLOCKING findings; record the rest, do not send them back as more work | VR-FIX | [protocols/verification.md](../protocols/verification.md) |
 | CR-18 | Import chains MUST NOT pull heavy deps | VR-IMPORT | [patterns/build-patterns.md](../patterns/build-patterns.md) |
 | CR-19 | Builds MUST have ZERO warnings | VR-LINT | [patterns/build-patterns.md](../patterns/build-patterns.md) |
 | CR-20 | ALL tests MUST pass before claiming complete | VR-TEST | [protocols/verification.md](../protocols/verification.md) |
@@ -69,9 +69,9 @@ All CR rules with verification types and reference links.
 13. **PROTOCOLS ARE MANDATORY** - Slash commands are execution instructions; reading is not following
 14. **BLAST RADIUS FIRST** - When changing any value, grep entire codebase before planning; documented sync patterns are necessary but not sufficient
 15. **CONTEXT HYGIENE** - Use subagents for exploration, /clear between unrelated tasks, update session state before compaction
-16. **FIX EVERYTHING ENCOUNTERED** - Every issue found during work MUST be fixed immediately, whether from current changes or pre-existing; "not in scope" is never valid
+16. **FIX BLOCKING FINDINGS** - A finding blocks only if proven by a failing test or planted defect, it breaks a property the change states in writing, and it lies in code the latest change touched; record every other finding as "recorded, not blocking"
 17. **MIGRATIONS HIT ALL ENVIRONMENTS** - Every schema change MUST be applied to all environments in the same session; a migration applied to 1 database is incomplete
-18. **SIMPLEST CORRECT SOLUTION** - When fixing or building, choose the simplest approach that is correct and complete. CR-9 mandates fixing all issues; this principle mandates fixing them simply. If scope expands beyond the original task, flag it before expanding.
+18. **SIMPLEST CORRECT SOLUTION** - When fixing or building, choose the simplest approach that is correct and complete. CR-9 mandates fixing blocking findings; this principle mandates fixing them simply. If scope expands beyond the original task, flag it before expanding.
 19. **ELEGANCE CHECK** - For non-trivial changes, pause and ask: "Is there a more elegant way?" If a fix feels hacky, implement the elegant solution. Skip for simple, obvious fixes. Would a staff engineer approve this approach?
 20. **ONE TASK PER SUBAGENT** - Each spawned agent gets a single focused task. Parallel spawning is encouraged but each agent receives one isolated concern. Never combine unrelated tasks in one spawn.
 21. **MEMORY IS MANDATORY** - ALL significant decisions, fixes, patterns, errors, config changes, new tools, and architectural learnings MUST be persisted to memory files BEFORE the session ends or /clear. Knowledge lost to session end is unrecoverable.

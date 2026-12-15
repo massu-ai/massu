@@ -26,9 +26,9 @@ Identify and fix performance bottlenecks in database queries, bundle size, rende
 
 ---
 
-## ZERO-GAP AUDIT LOOP
+## COMPLETION BAR
 
-**Performance optimization does NOT complete until a SINGLE COMPLETE AUDIT finds ZERO issues.**
+**Performance optimization does NOT complete until a pass finds zero BLOCKING findings and the test gate passes on the final bytes (see the blocking rule in `_shared-preamble.md`).**
 
 ### The Rule
 
@@ -37,23 +37,24 @@ PERFORMANCE AUDIT LOOP:
   1. Identify bottlenecks with measurements
   2. Apply optimizations
   3. Run ALL verification checks (patterns, types, build, benchmarks)
-  4. Count issues found
-  5. IF issues > 0:
-       - Fix ALL issues
-       - Re-run ENTIRE verification from Step 3
-  6. IF issues == 0:
+  4. Count BLOCKING findings
+  5. IF BLOCKING findings > 0:
+       - Fix them
+       - Re-run only the checks the fix commit could affect
+  6. IF BLOCKING findings == 0:
        - OPTIMIZATION VERIFIED
+       - Record other findings under "recorded, not blocking"
 ```
 
 ### Completion Requirement
 
 | Scenario | Action |
 |----------|--------|
-| Optimization breaks build | Fix it, re-verify ENTIRELY |
-| Re-verify finds regression | Fix it, re-verify ENTIRELY |
-| Re-verify finds 0 issues | **NOW** optimization complete |
+| Optimization breaks build | Fix it, re-verify what the fix changed |
+| Re-verify finds regression | Fix it, re-verify what the fix changed |
+| Re-verify finds 0 BLOCKING findings | **NOW** optimization complete |
 
-**Partial verification is NOT valid. ALL checks must pass in a SINGLE run.**
+**Each re-verification covers only what the previous fix commit changed.**
 
 ---
 

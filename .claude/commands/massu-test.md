@@ -34,7 +34,7 @@ Run tests intelligently, analyze failures, detect coverage gaps, and generate mi
 - In `--fix` mode: understand WHY before applying any fix
 - In `--generate` mode: follow vitest patterns from existing tests exactly
 - Report ALL failures, not just the first one
-- **FIX ALL ISSUES ENCOUNTERED (CR-9)** — in `--fix` mode, fix every failing test, not just one
+- **FIX FAILING TESTS (CR-9)** — in `--fix` mode, fix every failing test, not just one; other findings are recorded, not blocking (see the blocking rule in `_shared-preamble.md`)
 - **VR-TEST verification** — `npm test` must pass before commit
 - **Critical paths first** — Tool handlers, config parsing, DB operations need tests
 - **Isolation** — Tests must not depend on external state
@@ -42,20 +42,20 @@ Run tests intelligently, analyze failures, detect coverage gaps, and generate mi
 
 ---
 
-## ZERO-GAP AUDIT LOOP
+## BLOCKING-FINDINGS AUDIT LOOP
 
-**Test audit does NOT complete until a SINGLE COMPLETE AUDIT finds ZERO issues.**
+**Test audit does NOT complete until a pass finds ZERO BLOCKING findings (failing tests, untested critical paths the change touched) and the test gate passes on the final bytes.**
 
 ### The Rule
 
 ```
 TEST AUDIT LOOP:
   1. Run ALL test coverage and quality checks
-  2. Count gaps and issues found
-  3. IF issues > 0:
-       - Fix ALL issues (add tests, fix anti-patterns)
-       - Re-run ENTIRE audit from Step 1
-  4. IF issues == 0:
+  2. Count BLOCKING findings (record non-blocking findings separately)
+  3. IF blocking > 0:
+       - Fix the blocking findings (add tests, fix anti-patterns)
+       - Re-run only what the fix commit changed
+  4. IF blocking == 0:
        - TEST COVERAGE VERIFIED
 ```
 
@@ -63,11 +63,11 @@ TEST AUDIT LOOP:
 
 | Scenario | Action |
 |----------|--------|
-| Audit finds 3 untested critical paths | Add tests, re-run ENTIRE audit |
-| Re-audit finds 1 test quality issue | Fix it, re-run ENTIRE audit |
-| Re-audit finds 0 issues | **NOW** test coverage verified |
+| Audit finds 3 untested critical paths in changed code | Add tests, re-check what the fix changed |
+| Re-check finds 1 blocking test quality issue | Fix it, re-check what that fix changed |
+| Re-check finds 0 blocking issues | **NOW** test coverage verified |
 
-**Partial re-checks are NOT valid. The ENTIRE test audit must pass in a SINGLE run.**
+**Each re-check covers only what the previous fix commit changed; the test gate runs on the final bytes.**
 
 ---
 

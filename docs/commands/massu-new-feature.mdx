@@ -6,7 +6,7 @@ order: 35
 
 # /massu-new-feature
 
-A guided feature scaffolding workflow that creates new features with all established patterns pre-applied from the start. Includes a mandatory pattern alignment gate before coding and a zero-gap verification loop after implementation.
+A guided feature scaffolding workflow that creates new features with all established patterns pre-applied from the start. Includes a mandatory pattern alignment gate before coding and a verification loop after implementation.
 
 ## Usage
 
@@ -49,7 +49,7 @@ Runs the full verification suite:
 - Test suite (`npm test`)
 - Tool registration verification (VR-TOOL-REG)
 
-The verification loop repeats until a single complete pass finds zero issues.
+The verification loop repeats until a pass finds no blocking findings. A finding blocks only if a failing test proves it, it breaks a property the change states in writing, and it lies in code the latest change touched; everything else is recorded and lands with the work. Each repeat covers only what the previous fix changed.
 
 ### Component Reuse Check
 Before creating any new module, the command searches for existing modules with similar functionality. New modules are only created when nothing suitable exists.

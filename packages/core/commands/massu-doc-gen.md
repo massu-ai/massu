@@ -21,7 +21,7 @@ Scan the codebase for undocumented functions, modules, and exported types, then 
 
 - **Documentation ONLY** — never change logic, only add or update comments and docs
 - **Accuracy over completeness** — only document what the code actually does; never invent behavior
-- **FIX ALL ISSUES ENCOUNTERED (CR-9)** — incorrect existing docs found during scan MUST be corrected
+- **Fix BLOCKING findings; record the rest** — incorrect existing docs in code this change touches are corrected; others are listed under "recorded, not blocking" (see the blocking rule in `_shared-preamble.md`)
 - **Run type check after every file** — JSDoc tags must not introduce TS errors
 - **Read before writing** — always read the full function before writing its doc
 

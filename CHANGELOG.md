@@ -10,6 +10,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > redistributed under the **Apache License 2.0**. Full license + NOTICE:
 > `packages/core/assets/embedder/MODEL-LICENSE`.
 
+## [2.6.2] - 2026-12-15
+
+### Changed
+
+- **Review commands no longer tell the assistant to fix every finding at every severity.** The installed
+  commands, agents and protocols used to say a review, loop or audit was done only when it found nothing
+  at all, at any severity. Each pass could create new findings from the previous pass's fixes, so the
+  work rarely converged. They now use one rule. A finding blocks landing only if it is proven by a
+  failing test or a planted defect, breaks a property the change states in writing, and lies in code the
+  latest change touched. Every other finding is still reported, by severity, and is recorded alongside
+  the work instead of being sent back as more work. Each re-check covers only what the last fix changed,
+  and a property that keeps failing two passes in a row calls for a redesign rather than more patches.
+  Work is done when a pass finds nothing blocking and the test suite passes. Plans are reviewed against
+  their sources once instead of being audited until no gaps remain. Run `massu install-commands` to
+  install the new text.
+
 ## [2.6.1] - 2026-11-28
 
 ### Fixed

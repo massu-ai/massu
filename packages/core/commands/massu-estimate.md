@@ -21,7 +21,7 @@ Analyze a feature or change request, score its complexity across multiple dimens
 
 - Do NOT modify any files
 - All estimates MUST be based on actual codebase data — no guessing
-- FIX ALL ISSUES ENCOUNTERED (CR-9) — if blockers are found during analysis, flag them
+- Flag blockers found during analysis; record other findings under "recorded, not blocking" (see the blocking rule in `_shared-preamble.md`)
 - Express uncertainty explicitly — ranges are more honest than point estimates
 - Every complexity factor MUST be justified with a concrete codebase observation
 

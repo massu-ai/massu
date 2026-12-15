@@ -92,7 +92,7 @@ quality_result = Task(subagent_type="massu-quality-reviewer", model="sonnet", pr
 ")
 ```
 
-Fix ALL findings at ALL severity levels before proceeding (CR-45). CRITICAL, HIGH, MEDIUM, LOW — all get fixed. No severity is exempt.
+Fix BLOCKING findings before proceeding (see the blocking rule in `_shared-preamble.md`); record the rest under "recorded, not blocking". Findings are still classified by severity.
 
 ---
 
@@ -242,7 +242,7 @@ Categorize findings:
 ### 2G.6 Fix Loop
 
 ```
-issues = ALL findings from 2G.3-2G.5, sorted by priority (P0 first)
+issues = BLOCKING findings from 2G.3-2G.5, sorted by priority (P0 first); non-blocking findings go under "recorded, not blocking"
 
 FOR EACH issue WHERE priority <= P2:
   1. IDENTIFY root cause (Grep/Read source files)
@@ -250,7 +250,7 @@ FOR EACH issue WHERE priority <= P2:
   3. VERIFY fix (VR-GREP, VR-NEGATIVE, VR-BUILD, VR-TYPE)
   4. LOG fix in report
 
-Zero-issue standard: ALL P0/P1 fixed, ALL P2 fixed or documented with justification.
+Standard: every BLOCKING issue fixed; the rest recorded under "recorded, not blocking" (see the blocking rule in `_shared-preamble.md`).
 Circuit breaker: 5 iterations on same page -> ask user.
 ```
 
@@ -291,7 +291,7 @@ The golden path spawns multiple subagents across Phase 2. Follow these principle
 [GOLDEN PATH -- PHASE 2 COMPLETE]
   All plan items implemented
   Multi-perspective review: PASSED (security, architecture, quality)
-  Verification audit: PASSED (Loop #{iteration}, 0 gaps)
+  Verification audit: PASSED (Loop #{iteration}, 0 blocking findings)
   Post-build reflection: PERSISTED to memory
   Documentation sync: COMPLETE / N/A
   Browser verification: PASSED ({N} pages tested, {M} issues fixed) / SKIPPED (no UI files)

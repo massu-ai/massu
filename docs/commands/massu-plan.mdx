@@ -1,12 +1,12 @@
 ---
 title: "/massu-plan"
-description: "Audit and improve a plan document to the zero-gap standard"
+description: "Audit and improve a plan document to the plan bar"
 order: 2
 ---
 
 # /massu-plan
 
-The `/massu-plan` command audits an existing plan document against the zero-gap standard. It checks for missing deliverables, unclear verification requirements, incomplete blast radius analysis, and other plan quality issues.
+The `/massu-plan` command audits an existing plan document against the plan bar. It checks for missing deliverables, unclear verification requirements, incomplete blast radius analysis, and other plan quality issues.
 
 ## Usage
 
@@ -27,9 +27,9 @@ The `/massu-plan` command audits an existing plan document against the zero-gap 
 4. **Suggests improvements** to close each gap
 5. **Updates the plan document** with improvements (plan doc only, not source code)
 
-## The Zero-Gap Standard
+## The Plan Bar
 
-A plan meets the zero-gap standard when:
+A plan is ready for implementation when one pass that reads the plan against the source finds no new critical problem. Fix what that pass finds, then stop; do not re-audit the plan until it is clean. A good plan has:
 
 - Every deliverable has a specific file path
 - Every deliverable has a verification type (VR-FILE, VR-GREP, VR-BUILD, VR-TEST, etc.)
@@ -60,5 +60,5 @@ A plan meets the zero-gap standard when:
 ## Important Notes
 
 - This command only modifies the plan document, never source code
-- Run `/massu-plan` iteratively until the plan has zero findings
-- A plan with findings should not proceed to `/massu-loop`
+- Run `/massu-plan` once, fix what it finds, then stop
+- A plan with an unresolved critical problem should not proceed to `/massu-loop`; other findings are recorded and do not hold it back

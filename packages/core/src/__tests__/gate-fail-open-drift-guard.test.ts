@@ -106,8 +106,8 @@ describe('gate fail-open drift-guard (incident 2026-07-23 — a WARN is not a PA
         `If the skip is genuinely legitimate (the check is NOT APPLICABLE, e.g. an explicit ` +
         `operator bypass), add its sentinel to FAIL_OPEN_EXEMPT with a stated reason so the ` +
         `decision is reviewed rather than accidental.\n` +
-        `Prime directive (2026-07-23): every issue is fixed regardless of severity — WARNINGS ` +
-        `INCLUDED. A WARN is a failure that has not been triaged yet.\n`,
+        `Prime directive (2026-07-23): a gate that cannot perform its check FAILS — ` +
+        `a WARN on that path INCLUDED. A WARN is a failure that has not been triaged yet.\n`,
     ).toEqual([]);
   });
 

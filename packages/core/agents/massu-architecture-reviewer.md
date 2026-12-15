@@ -119,6 +119,6 @@ ARCHITECTURE_GATE: PASS/FAIL
 ## Rules
 1. Focus on DESIGN, not syntax - leave syntax to pattern-scanner
 2. Every finding needs file:line reference and recommended fix
-3. DESIGN_ISSUES > 0 with severity HIGH = FAIL gate
-4. Check that the WHOLE system still makes sense, not just the diff
+3. A BLOCKING design issue = FAIL gate (see the blocking rule in .claude/commands/_shared-preamble.md); report other issues under "recorded, not blocking"
+4. Check that the change still fits the system, covering only what changed since the previous pass's fix commit
 5. Do NOT loop - one complete pass and return

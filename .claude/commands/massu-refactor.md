@@ -30,7 +30,7 @@ Restructure code safely, ensuring behavioral equivalence at every step. Changes 
 - **Incremental batches only** — max 3 files per batch, verify after each
 - **Never skip verification** — every batch gets type check + test run
 - **Revert on regression** — if a batch breaks tests, revert it before continuing
-- **FIX ALL ISSUES ENCOUNTERED (CR-9)** — pre-existing issues found during refactoring MUST be fixed
+- **Fix BLOCKING findings; record the rest** — pre-existing issues outside the code this refactor touches are listed under "recorded, not blocking" (see the blocking rule in `_shared-preamble.md`)
 - **Proof > reasoning. Commands > assumptions.**
 
 ---
@@ -363,7 +363,7 @@ After refactoring, if any issues were discovered:
 1. **Record the pattern** - What went wrong and how it was fixed
 2. **Check if pattern scanner should be updated** - Can the check be automated?
 3. **Update session state** - Record in `.claude/session-state/CURRENT.md`
-4. **Search codebase-wide** - Verify no other instances of same bad pattern (CR-9)
+4. **Search codebase-wide** - Find other instances of the same bad pattern; fix those in touched code, record the rest
 
 ---
 

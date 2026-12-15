@@ -23,7 +23,7 @@ Perform a comprehensive code review across 7 dimensions: pattern compliance, sec
 - Review ALL changed files, not just a sample
 - Security findings are ALWAYS reported, even if minor
 - Output structured findings that can be acted on
-- **ALL findings at ALL severity levels MUST be fixed by the caller (CR-45)** — this tool reports, the caller fixes. No severity is exempt. When used as part of a workflow (golden path, massu-loop, etc.), the parent command is responsible for fixing every finding before proceeding
+- **Report every finding with its severity, and mark which are BLOCKING** — this tool reports, the caller fixes BLOCKING findings only; every other finding goes under "recorded, not blocking" and lands with the work (see the blocking rule in `_shared-preamble.md`). When used as part of a workflow (golden path, massu-loop, etc.), the parent command fixes the BLOCKING findings before proceeding
 
 ---
 

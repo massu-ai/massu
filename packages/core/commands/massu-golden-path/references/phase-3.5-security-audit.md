@@ -10,7 +10,7 @@
 
 ## Purpose
 
-Run a full adversarial security audit loop against ALL files changed in this golden path run. This is a deep, iterative audit with parallel red-team agents that converges to zero findings. It runs AFTER simplification (Phase 3) so the audit targets the final, cleaned-up code -- and BEFORE pre-commit verification (Phase 4) so all security fixes are included in the verification gates.
+Run a full adversarial security audit loop against ALL files changed in this golden path run. This is a deep, iterative audit with parallel red-team agents that ends at a pass with zero BLOCKING findings (see the blocking rule in `_shared-preamble.md`). It runs AFTER simplification (Phase 3) so the audit targets the final, cleaned-up code -- and BEFORE pre-commit verification (Phase 4) so all security fixes are included in the verification gates.
 
 **This phase is NEVER skipped.** Security is non-negotiable regardless of change size, type, or scope.
 
@@ -51,11 +51,11 @@ Run the full security audit protocol against the scoped files:
 
 2. **Consolidate findings** -- deduplicate across agents, take higher severity on disagreements
 
-3. **Fix ALL findings** -- CRITICAL first, then HIGH, MEDIUM, LOW. INFO documented only.
+3. **Fix BLOCKING findings** -- CRITICAL first, then HIGH, MEDIUM, LOW. Findings that are not blocking (not proven by a failing test or planted defect, or not in code the latest change touched) are recorded under "recorded, not blocking" and land with the work. INFO documented only.
 
 4. **Verify fixes** -- import checks, input validation tests, functionality preserved
 
-5. **Loop until zero findings** -- max 5 iterations, escalate to user if still failing after 5
+5. **Loop until a pass has zero BLOCKING findings** -- each re-pass covers only what the previous fix commit changed; max 5 iterations, escalate to user if still failing after 5. If the same property draws blocking findings in two passes running, stop patching and redesign, starting from an external search.
 
 ---
 
@@ -87,14 +87,15 @@ Every audit iteration MUST verify the complete attack vector checklist:
 
 ## 3.5.4 Completion Gate
 
-The phase completes ONLY when the audit loop achieves a clean pass with zero findings.
+The phase completes ONLY when the audit loop achieves a pass with zero BLOCKING findings.
 
 ```
 SECURITY_AUDIT_GATE: PASS
   Iterations: [N]
-  Total findings fixed: [N]
+  Total blocking findings fixed: [N]
   Breakdown: [X] CRITICAL, [X] HIGH, [X] MEDIUM, [X] LOW fixed
-  Clean pass: Iteration [N]
+  Recorded, not blocking: [N]
+  Zero-blocking pass: Iteration [N]
 ```
 
 **Do NOT proceed to Phase 4 until SECURITY_AUDIT_GATE = PASS.**
@@ -104,7 +105,7 @@ SECURITY_AUDIT_GATE: PASS
 ## Rules
 
 1. **NEVER skip this phase** -- not for small changes, not for docs, not for config
-2. **NEVER proceed with findings unfixed** -- zero means zero
-3. **ALL severity levels get fixed** -- CRITICAL through LOW
+2. **NEVER proceed with a BLOCKING finding unfixed** -- non-blocking findings are recorded, not sent back as more work
+3. **Severity classifies, it does not block** -- a finding of any severity blocks only if it meets the three blocking conditions
 4. **No commit prompt** -- unlike standalone security audit commands, do NOT offer to commit here (Phase 4 handles commits)
 5. **Findings feed Phase 4** -- security fixes are verified by Phase 4's type check, build, lint, and secrets gates automatically

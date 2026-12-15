@@ -174,10 +174,12 @@ python3 - "$ADAPTER_CFG" <<'PY'
 import io, sys
 p = sys.argv[1]
 s = io.open(p, encoding='utf-8').read()
-old = 'export default defineProject({'
+# Anchor on the adapter's real shape. It was `export default defineProject({` until the D-9
+# amendment (2026-12-06) made each adapter an armed run root of its own.
+old = 'export default withHangDetection(defineConfig({'
 assert s.count(old) == 1, 'P3 anchor missing — plant would be inert'
 # A shape the guard does not model: no `export default <fn>(`.
-s = s.replace(old, 'const cfg = defineProject({', 1)
+s = s.replace(old, 'const cfg = withHangDetection(defineConfig({', 1)
 io.open(p, 'w', encoding='utf-8').write(s)
 PY
 expect_red_because 'P3 a config with no recognisable default export fails CLOSED' \

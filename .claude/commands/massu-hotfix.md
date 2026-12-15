@@ -23,13 +23,13 @@ Apply **minimal, targeted fixes** for production issues with fast verification a
 - **Rollback ready** - Know how to undo before applying
 - **No secrets** - Security rules still apply
 - **Document everything** - Full audit trail
-- **FIX ALL INSTANCES (CR-9)** - If the bug exists in multiple files, fix ALL of them. Search codebase for the same pattern.
+- **FIX ALL INSTANCES OF THE BUG (CR-9)** - If the bug exists in multiple files, fix ALL of them. Search codebase for the same pattern. Other findings are recorded, not blocking (see the blocking rule in `_shared-preamble.md`).
 
 ---
 
-## ZERO-GAP AUDIT LOOP
+## BLOCKING-FINDINGS VERIFICATION LOOP
 
-**Even hotfixes do NOT deploy until a SINGLE COMPLETE VERIFICATION finds ZERO issues.**
+**Even hotfixes do NOT deploy until a pass finds ZERO BLOCKING findings and the test gate passes on the final bytes.**
 
 ### The Rule
 
@@ -37,11 +37,11 @@ Apply **minimal, targeted fixes** for production issues with fast verification a
 HOTFIX VERIFICATION LOOP:
   1. Apply minimal fix
   2. Run verification checks (patterns, types, build, tests)
-  3. Count issues found
-  4. IF issues > 0:
-       - Fix ALL issues
-       - Re-run ENTIRE verification from Step 2
-  5. IF issues == 0:
+  3. Count BLOCKING findings and gate failures (record non-blocking findings separately)
+  4. IF blocking > 0:
+       - Fix the blocking findings
+       - Re-run the gates on the final bytes; re-check only what the fix changed
+  5. IF blocking == 0:
        - HOTFIX VERIFIED
        - Safe to deploy
 ```
@@ -50,11 +50,11 @@ HOTFIX VERIFICATION LOOP:
 
 | Scenario | Action |
 |----------|--------|
-| Fix introduces type error | Fix it, re-verify ENTIRELY |
-| Re-verify finds pattern violation | Fix it, re-verify ENTIRELY |
-| Re-verify finds 0 issues | **NOW** hotfix can deploy |
+| Fix introduces type error | Fix it, re-run the gates |
+| Re-verify finds blocking pattern violation | Fix it, re-check what the fix changed |
+| Re-verify finds 0 blocking issues | **NOW** hotfix can deploy |
 
-**Partial verification is NOT valid. ALL checks must pass in a SINGLE run before deploy.**
+**ALL gates must pass in a SINGLE run on the final bytes before deploy. Non-blocking findings are recorded, not blocking.**
 
 ---
 

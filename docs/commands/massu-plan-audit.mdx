@@ -1,11 +1,11 @@
 ---
 title: "/massu-plan-audit"
-description: "Combined plan creation and zero-gap audit in one autonomous flow"
+description: "Combined plan creation and audit in one autonomous flow"
 ---
 
 # /massu-plan-audit
 
-Combines `/massu-create-plan` and `/massu-plan` into one uninterrupted flow. Creates the implementation plan, then immediately transitions to the audit loop, iterating until zero gaps remain -- no user intervention needed.
+Combines `/massu-create-plan` and `/massu-plan` into one uninterrupted flow. Creates the implementation plan, then immediately transitions to the audit pass, fixing what it finds and stopping once the plan bar holds (one source-reading pass with no new critical problems) -- no user intervention needed.
 
 ## When to Use
 
@@ -16,9 +16,9 @@ Combines `/massu-create-plan` and `/massu-plan` into one uninterrupted flow. Cre
 ## What It Does
 
 - **Phase A**: Creates the plan following the massu-create-plan protocol
-- **Phase B**: Immediately transitions to the audit loop (massu-plan protocol)
-- **Phase C**: Loops until zero gaps are found (no user intervention)
-- **Phase D**: Presents the zero-gap plan and stops
+- **Phase B**: Immediately transitions to the audit pass (massu-plan protocol)
+- **Phase C**: Fixes what the audit pass finds, then stops (no user intervention)
+- **Phase D**: Presents the plan, with any non-blocking findings listed as recorded, and stops
 
 ## Usage
 

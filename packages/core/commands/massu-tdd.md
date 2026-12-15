@@ -24,7 +24,7 @@ Implement features or fix bugs using strict test-first development. Write the te
 - **Refactor ONLY when green** - never refactor with failing tests
 - **VR-proof at every step** - show test output proving RED/GREEN status
 - **Pattern compliance** - IMPROVE phase must apply project patterns
-- **FIX ALL ISSUES ENCOUNTERED (CR-9)** - if tests reveal other bugs, fix them
+- **FIX BLOCKING FINDINGS (CR-9)** - if tests reveal other bugs in code the change touched, fix them; other findings are recorded, not blocking (see the blocking rule in `_shared-preamble.md`)
 
 ---
 

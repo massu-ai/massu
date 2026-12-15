@@ -22,7 +22,7 @@ npx massu license check --min enterprise || exit 1
 
 ## Objective
 
-Execute a thorough security audit covering authentication, authorization, data protection, and common vulnerabilities. **Zero tolerance for security gaps.**
+Execute a thorough security audit covering authentication, authorization, data protection, and common vulnerabilities. **Blocking security findings are fixed before landing.**
 
 ---
 
@@ -35,24 +35,24 @@ Execute a thorough security audit covering authentication, authorization, data p
 - **Input validation** - Zod schemas on all inputs
 - **No prototype pollution** - Never use `prototype` as object key
 - **Proof required** - Show grep/query output as evidence
-- **FIX ALL ISSUES ENCOUNTERED (CR-9)** - If ANY issue is discovered during security audit - whether from current changes OR pre-existing - fix it immediately. "Not in scope" and "pre-existing" are NEVER valid reasons to skip a fix. When fixing a bug, search entire codebase for same pattern and fix ALL instances.
+- **FIX BLOCKING FINDINGS (CR-9)** - A finding blocks only if it is proven by a failing test or planted defect, breaks a property the change states in writing, and lies in code the latest change touched (see the blocking rule in `_shared-preamble.md`). Fix those immediately and search the codebase for the same pattern (fix all instances of that bug). Every other finding goes under "recorded, not blocking" and lands with the work.
 
 ---
 
-## ZERO-GAP AUDIT LOOP
+## BLOCKING-FINDINGS AUDIT LOOP
 
-**This security audit does NOT complete until a SINGLE COMPLETE AUDIT finds ZERO issues.**
+**This security audit does NOT complete until a pass finds ZERO BLOCKING findings and the test gate passes on the final bytes.**
 
 ### The Rule
 
 ```
 SECURITY AUDIT LOOP:
   1. Run ALL security checks (all sections)
-  2. Count total security issues found
-  3. IF issues > 0:
-       - Fix ALL issues
-       - Re-run ENTIRE audit from Step 1
-  4. IF issues == 0:
+  2. Count BLOCKING security findings (record non-blocking findings separately)
+  3. IF blocking > 0:
+       - Fix the blocking findings
+       - Re-run only what the fix commit changed
+  4. IF blocking == 0:
        - SECURITY CERTIFIED
 ```
 
@@ -60,11 +60,11 @@ SECURITY AUDIT LOOP:
 
 | Scenario | Action |
 |----------|--------|
-| Audit finds 3 vulnerabilities | Fix all 3, re-run ENTIRE audit |
-| Re-audit finds 1 issue | Fix it, re-run ENTIRE audit |
-| Re-audit finds 0 issues | **NOW** security passes |
+| Audit finds 3 blocking vulnerabilities | Fix all 3, re-check what the fix changed |
+| Re-check finds 1 blocking issue | Fix it, re-check what that fix changed |
+| Re-check finds 0 blocking issues | **NOW** security passes |
 
-**Partial re-checks are NOT valid. The ENTIRE security audit must pass in a SINGLE run.**
+**Each re-check covers only what the previous fix commit changed. If the same property draws blocking findings in two passes running, stop patching and redesign, starting from an external search.**
 
 ---
 
@@ -620,7 +620,7 @@ If the bad pattern is detectable by grep, add check to `scripts/pattern-scanner.
 
 ---
 
-**Remember: Zero tolerance for CRITICAL and HIGH issues. Block deployment until fixed.**
+**Remember: A proven CRITICAL or HIGH issue in code the change touched blocks deployment until fixed; everything else is recorded, not blocking.**
 
 ---
 

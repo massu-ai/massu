@@ -10,6 +10,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > redistributed under the **Apache License 2.0**. Full license + NOTICE:
 > `packages/core/assets/embedder/MODEL-LICENSE`.
 
+## [2.6.4] - 2026-12-15
+
+### Fixed
+
+- **The knowledge index no longer goes stale.** massu reads its knowledge index on every prompt to
+  recall relevant notes, but it only rebuilt the index when one of its knowledge tools was called. If
+  none was, recall could keep showing text you had since changed or deleted, for months. Session start
+  now checks whether any indexed file changed and, if so, rebuilds the index in the background, so
+  startup does not wait. Searches keep using the previous index until the new one is complete. Set
+  `MASSU_KNOWLEDGE_REINDEX=0` to turn this off.
+
 ## [2.6.3] - 2026-12-15
 
 ### Security

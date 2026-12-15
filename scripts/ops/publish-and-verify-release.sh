@@ -231,8 +231,21 @@ FAILED=0
 #   FAIL     the publish was refused, or the version is absent in
 #            --verify-only, or the served tarball is wrong              exit 1
 # Incident 2026-11-08: a successful publish was reported FAIL, and every publish left the tree dirty.
+#
+# VISIBLE IS NOT DOWNLOADABLE EITHER. 2.6.3 (2026-12-15) was visible to `npm view` after
+# 155 s and then reported FAIL with "could not fetch the published tarball": the tarball
+# and the install read the registry's download path, which lags the metadata the same way.
+# A --verify-only run minutes later passed. So every destination read below polls against
+# ONE shared deadline, and a read that is still lagging when it expires is PENDING (when
+# this run's publish was accepted), never FAIL. Only content that is fetched AND wrong fails.
 DEADLINE_SECS="${MASSU_PUBLISH_VERIFY_DEADLINE_SECS:-300}"
-POLL_SECS=5
+# Overridable ONLY so the verdict test can poll without sleeping; releases never set it.
+POLL_SECS="${MASSU_PUBLISH_VERIFY_POLL_SECS:-5}"
+# Each poll advances the shared clock by POLL_SECS, so 0 would never reach the deadline
+# and every lagging read would loop forever. Refuse it rather than hang.
+case "$POLL_SECS" in
+  ''|*[!0-9]*|0) echo "MASSU_PUBLISH_VERIFY_POLL_SECS must be a whole number >= 1 (got '${POLL_SECS}')" >&2; exit 2 ;;
+esac
 WAITED=0
 NOW=""
 while :; do
@@ -242,6 +255,42 @@ while :; do
   sleep "$POLL_SECS"
   WAITED=$((WAITED + POLL_SECS))
 done
+
+# Run "$@" until it succeeds or the shared deadline passes. Returns the command's success,
+# so a caller can tell "fetched" from "still not fetchable when the time ran out".
+poll_until_deadline() {
+  while :; do
+    "$@" && return 0
+    [ "$WAITED" -ge "$DEADLINE_SECS" ] && return 1
+    sleep "$POLL_SECS"
+    WAITED=$((WAITED + POLL_SECS))
+  done
+}
+
+# A destination read that never succeeded. If this run's publish was accepted, that is the
+# registry's download lag: PENDING, exit 3. Otherwise it is a FAIL the caller records.
+lagging_read() {
+  local what="$1"
+  if [ "${PUBLISH_RC:-}" = "0" ]; then
+    echo
+    info "npm accepted this run's publish (exit 0) and serves ${VERSION}, but ${what} still failed after ${WAITED}s."
+    info "That is the registry's download path lagging its metadata, not evidence of a bad package. Do NOT re-publish."
+    info "Re-run:  scripts/ops/publish-and-verify-release.sh --verify-only"
+    echo -e "RESULT: PENDING — ${VERSION} was accepted; ${what} is not yet possible."
+    exit 3
+  fi
+  bad "${what} failed after ${WAITED}s — cannot verify what consumers receive"
+  FAILED=1
+}
+
+fetch_tarball() {
+  ( cd "$TARBALL_DIR" && npm pack "@massu/core@${VERSION}" >/dev/null 2>&1 ) || return 1
+  [ -n "$(find "$TARBALL_DIR" -maxdepth 1 -type f -name '*.tgz' 2>/dev/null | head -1)" ]
+}
+
+install_served() {
+  npm install --prefix "$TARBALL_DIR/inst" --ignore-scripts --no-audit --no-fund -q "@massu/core@${VERSION}" >/dev/null 2>&1
+}
 
 if [ "$NOW" != "$VERSION" ]; then
   echo
@@ -266,22 +315,22 @@ info "dist-tag latest -> $(npm view @massu/core dist-tags.latest 2>/dev/null || 
 
 TARBALL_DIR="$(mktemp -d -t massu-release-verify-XXXXXX)" || exit 2
 trap 'rm -rf "${TARBALL_DIR:?}"' EXIT
-( cd "$TARBALL_DIR" && npm pack "@massu/core@${VERSION}" >/dev/null 2>&1 )
-TGZ="$(find "$TARBALL_DIR" -maxdepth 1 -type f -name '*.tgz' 2>/dev/null | head -1)"
+TGZ=""
+if poll_until_deadline fetch_tarball; then
+  TGZ="$(find "$TARBALL_DIR" -maxdepth 1 -type f -name '*.tgz' 2>/dev/null | head -1)"
+fi
 if [ -z "$TGZ" ]; then
-  bad "could not fetch the published tarball — cannot verify what consumers receive"
-  FAILED=1
+  lagging_read "fetching the published tarball"
 else
   ok "fetched $(basename "$TGZ")"
   ( cd "$TARBALL_DIR" && tar xzf "$TGZ" )
   if [ -d "$TARBALL_DIR/package/dist/hooks" ]; then
     verify_dist "$TARBALL_DIR/package/dist/hooks" "PUBLISHED tarball dist/hooks" || FAILED=1
     # The bundle needs its dependencies to run, so ask an INSTALL of the served version.
-    if npm install --prefix "$TARBALL_DIR/inst" --ignore-scripts --no-audit --no-fund -q "@massu/core@${VERSION}" >/dev/null 2>&1; then
+    if poll_until_deadline install_served; then
       verify_gate_decides "$TARBALL_DIR/inst/node_modules/@massu/core/dist/hooks/pre-tool-use-gate.js" "PUBLISHED gate" || FAILED=1
     else
-      bad "could not install @massu/core@${VERSION} to ask its gate — not verified"
-      FAILED=1
+      lagging_read "installing @massu/core@${VERSION} to ask its gate"
     fi
   else
     bad "the published tarball has no dist/hooks — consumers get no hooks at all"

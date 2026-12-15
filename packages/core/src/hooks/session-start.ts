@@ -56,6 +56,53 @@ export function startRecallWarmUp(): boolean {
   }
 }
 
+/** Set by main() so the index-status line says whether a rebuild is already under way. */
+let knowledgeReindexStarted = false;
+
+/**
+ * Rebuild the knowledge index in a detached copy of this bundle when it is stale.
+ *
+ * The index is read on every prompt (memory-recall) and at session start, read-only, and the only
+ * other rebuild runs inside a `massu_knowledge_*` tool call. Without one, the index can stay months
+ * stale while recall keeps surfacing text that has since been replaced. Session start therefore
+ * launches `session-start.js --reindex-knowledge`:
+ * `unref` + `stdio: 'ignore'`, so startup never waits (a full rebuild measured 4.75 s for 943
+ * files; the staleness check 13 ms, in the child). The rebuild is one transaction under WAL, so a
+ * reader sees the old index until it commits. Only an EXISTING index is refreshed; a repo that has
+ * never built one keeps today's lazy build on first tool use. Disable with MASSU_KNOWLEDGE_REINDEX=0.
+ */
+export function startKnowledgeReindex(knowledgeDbPath: string): boolean {
+  if (process.env.MASSU_KNOWLEDGE_REINDEX === '0') return false;
+  if (!existsSync(knowledgeDbPath)) return false;
+  try {
+    const self = fileURLToPath(import.meta.url);
+    // From source (tsx, vitest) there is no bundle to re-run; the bundled hook is what users run.
+    if (!self.endsWith('.js')) return false;
+    spawn(process.execPath, [self, '--reindex-knowledge'], { detached: true, stdio: 'ignore' }).unref();
+    return true;
+  } catch (err) {
+    recordHookFailure('session-start:knowledge-reindex-spawn', err);
+    return false;
+  }
+}
+
+/**
+ * The child's work: rebuild only if a file under the indexed roots changed since the last build.
+ * Returns which happened, so the caller (and the test) can tell "rebuilt" from "already fresh".
+ */
+export async function runKnowledgeReindex(): Promise<'rebuilt' | 'fresh'> {
+  const { getKnowledgeDb } = await import('../knowledge-db.ts');
+  const { isKnowledgeStale, indexAllKnowledge } = await import('../knowledge-indexer.ts');
+  const db = getKnowledgeDb();
+  try {
+    if (!isKnowledgeStale(db)) return 'fresh';
+    indexAllKnowledge(db);
+    return 'rebuilt';
+  } finally {
+    db.close();
+  }
+}
+
 interface HookInput {
   session_id: string;
   transcript_path: string;
@@ -65,6 +112,17 @@ interface HookInput {
 }
 
 async function main(): Promise<void> {
+  if (process.argv.includes('--reindex-knowledge')) {
+    // The detached child started by startKnowledgeReindex(): no stdin, no context. Its stdio is
+    // ignored, so a failure is recorded through the hook-failure signal, which `massu doctor` reads.
+    try {
+      await runKnowledgeReindex();
+      process.exit(0);
+    } catch (err) {
+      recordHookFailure('session-start:knowledge-reindex', err);
+      process.exit(1);
+    }
+  }
   try {
     // Read stdin
     const input = await readStdin();
@@ -167,6 +225,10 @@ async function main(): Promise<void> {
       } catch (_renderErr) {
         // Non-blocking, always. A renderer failure must never block session start.
       }
+
+      // Refresh a stale knowledge index in the background (detached, never awaited). Started
+      // BEFORE buildContext, whose index-status line reports whether it is under way.
+      knowledgeReindexStarted = startKnowledgeReindex(getResolvedPaths().knowledgeDbPath);
 
       // Build context
       const context = await buildContext(db, session_id, source ?? 'startup', tokenBudget, session?.task_id ?? null);
@@ -358,7 +420,7 @@ async function buildContext(db: Database.Database, sessionId: string, source: st
           const ageHours = Math.round(ageMs / 3600000);
           if (ageHours > 24) {
             sections.push({
-              text: `### Knowledge Index Status\nIndex has ${stats.doc_count} documents, last indexed ${ageHours}h ago. Consider re-indexing.\n`,
+              text: `### Knowledge Index Status\nIndex has ${stats.doc_count} documents, last indexed ${ageHours}h ago. ${knowledgeReindexStarted ? 'A background rebuild has started; it replaces the index when it finishes.' : 'Not rebuilding automatically (MASSU_KNOWLEDGE_REINDEX=0 or no bundle); a massu_knowledge_* tool call rebuilds it.'}\n`,
               importance: 3,
             });
           }

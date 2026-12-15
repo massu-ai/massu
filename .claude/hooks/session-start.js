@@ -4789,14 +4789,14 @@ function ingestMemoryFile(db, sessionId, filePath) {
     );
     return "skipped";
   }
-  const basename5 = stripMdExtension(filePath);
+  const basename6 = stripMdExtension(filePath);
   const fm = readMemoryFileFrontmatter(content);
-  let name = basename5;
+  let name = basename6;
   let description = "";
   let type = "discovery";
   let confidence;
   if (fm) {
-    name = fm.name ?? basename5;
+    name = fm.name ?? basename6;
     description = fm.description ?? "";
     type = readMemoryKey(fm, "type") ?? "discovery";
     const rawConfidence = readMemoryKey(fm, "confidence");
@@ -4967,6 +4967,786 @@ var init_consolidation_config = __esm({
   }
 });
 
+// src/knowledge-db.ts
+var knowledge_db_exports = {};
+__export(knowledge_db_exports, {
+  embedMissingChunks: () => embedMissingChunks,
+  getKnowledgeDb: () => getKnowledgeDb,
+  initKnowledgeSchema: () => initKnowledgeSchema,
+  upsertChunkEmbedding: () => upsertChunkEmbedding
+});
+function getKnowledgeDb() {
+  const dbPath = getResolvedPaths().knowledgeDbPath;
+  const db = openDatabase2(dbPath);
+  db.pragma("journal_mode = WAL");
+  db.pragma("foreign_keys = ON");
+  initKnowledgeSchema(db);
+  return db;
+}
+function initKnowledgeSchema(db) {
+  db.exec(`
+    -- Core document chunks (parsed from .claude/**/*.md)
+    CREATE TABLE IF NOT EXISTS knowledge_documents (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      file_path TEXT NOT NULL,
+      category TEXT NOT NULL,
+      title TEXT NOT NULL,
+      description TEXT,
+      content_hash TEXT NOT NULL,
+      indexed_at TEXT NOT NULL,
+      indexed_at_epoch INTEGER NOT NULL
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_kd_filepath ON knowledge_documents(file_path);
+    CREATE INDEX IF NOT EXISTS idx_kd_category ON knowledge_documents(category);
+
+    -- Structured chunks within documents
+    CREATE TABLE IF NOT EXISTS knowledge_chunks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      document_id INTEGER NOT NULL REFERENCES knowledge_documents(id) ON DELETE CASCADE,
+      chunk_type TEXT NOT NULL CHECK(chunk_type IN (
+        'section', 'table_row', 'code_block', 'rule', 'incident', 'pattern', 'command', 'mismatch'
+      )),
+      heading TEXT,
+      content TEXT NOT NULL,
+      line_start INTEGER,
+      line_end INTEGER,
+      metadata TEXT DEFAULT '{}'
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_kc_doc ON knowledge_chunks(document_id);
+    CREATE INDEX IF NOT EXISTS idx_kc_type ON knowledge_chunks(chunk_type);
+    CREATE INDEX IF NOT EXISTS idx_kc_heading ON knowledge_chunks(heading);
+
+    -- Canonical Rules index
+    CREATE TABLE IF NOT EXISTS knowledge_rules (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      rule_id TEXT UNIQUE NOT NULL,
+      rule_text TEXT NOT NULL,
+      vr_type TEXT,
+      reference_path TEXT,
+      severity TEXT DEFAULT 'HIGH',
+      prevention_summary TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_kr_id ON knowledge_rules(rule_id);
+  `);
+  const rulesCols = db.prepare(`PRAGMA table_info(knowledge_rules)`).all();
+  if (!rulesCols.some((c) => c.name === "source")) {
+    db.exec(
+      `ALTER TABLE knowledge_rules ADD COLUMN source TEXT NOT NULL DEFAULT 'framework'`
+    );
+  }
+  db.exec(`
+
+    -- Verification Requirements index
+    CREATE TABLE IF NOT EXISTS knowledge_verifications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      vr_type TEXT UNIQUE NOT NULL,
+      command TEXT NOT NULL,
+      expected TEXT NOT NULL,
+      use_when TEXT NOT NULL,
+      catches TEXT,
+      category TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_kv_type ON knowledge_verifications(vr_type);
+    CREATE INDEX IF NOT EXISTS idx_kv_category ON knowledge_verifications(category);
+
+    -- Incident index
+    CREATE TABLE IF NOT EXISTS knowledge_incidents (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      incident_num INTEGER UNIQUE NOT NULL,
+      date TEXT NOT NULL,
+      type TEXT NOT NULL,
+      gap_found TEXT NOT NULL,
+      prevention TEXT NOT NULL,
+      cr_added TEXT,
+      root_cause TEXT,
+      user_quote TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_ki_num ON knowledge_incidents(incident_num);
+    CREATE INDEX IF NOT EXISTS idx_ki_type ON knowledge_incidents(type);
+    CREATE INDEX IF NOT EXISTS idx_ki_cr ON knowledge_incidents(cr_added);
+
+    -- Schema mismatch quick lookup
+    -- P-H013 (plan-stage-c-high-batch): the source column no longer has a
+    -- SQL DEFAULT. Previously the value was a JS template-literal
+    -- interpolation baked into the customer SQLite at schema creation
+    -- time, so later config changes were ignored. Default is now applied
+    -- at INSERT time via getConfig().conventions.knowledgeSourceFiles[0]
+    -- in knowledge-indexer.ts -- a runtime config lookup that reflects
+    -- the customers current config.
+    CREATE TABLE IF NOT EXISTS knowledge_schema_mismatches (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      table_name TEXT NOT NULL,
+      wrong_column TEXT NOT NULL,
+      correct_column TEXT NOT NULL,
+      source TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_ksm_table ON knowledge_schema_mismatches(table_name);
+
+    -- Cross-reference graph
+    CREATE TABLE IF NOT EXISTS knowledge_edges (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      source_type TEXT NOT NULL,
+      source_id TEXT NOT NULL,
+      target_type TEXT NOT NULL,
+      target_id TEXT NOT NULL,
+      edge_type TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_ke_source ON knowledge_edges(source_type, source_id);
+    CREATE INDEX IF NOT EXISTS idx_ke_target ON knowledge_edges(target_type, target_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_ke_unique ON knowledge_edges(source_type, source_id, target_type, target_id, edge_type);
+
+    -- Staleness tracking
+    CREATE TABLE IF NOT EXISTS knowledge_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+  `);
+  try {
+    db.exec(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts USING fts5(
+        heading, content, chunk_type, file_path
+      );
+
+      CREATE TRIGGER IF NOT EXISTS kc_fts_insert AFTER INSERT ON knowledge_chunks BEGIN
+        INSERT INTO knowledge_fts(rowid, heading, content, chunk_type, file_path)
+        SELECT new.id, new.heading, new.content, new.chunk_type, kd.file_path
+        FROM knowledge_documents kd WHERE kd.id = new.document_id;
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS kc_fts_delete AFTER DELETE ON knowledge_chunks BEGIN
+        INSERT INTO knowledge_fts(knowledge_fts, rowid, heading, content, chunk_type, file_path)
+        SELECT 'delete', old.id, old.heading, old.content, old.chunk_type, kd.file_path
+        FROM knowledge_documents kd WHERE kd.id = old.document_id;
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS kc_fts_update AFTER UPDATE ON knowledge_chunks BEGIN
+        INSERT INTO knowledge_fts(knowledge_fts, rowid, heading, content, chunk_type, file_path)
+        SELECT 'delete', old.id, old.heading, old.content, old.chunk_type, kd.file_path
+        FROM knowledge_documents kd WHERE kd.id = old.document_id;
+        INSERT INTO knowledge_fts(rowid, heading, content, chunk_type, file_path)
+        SELECT new.id, new.heading, new.content, new.chunk_type, kd.file_path
+        FROM knowledge_documents kd WHERE kd.id = new.document_id;
+      END;
+    `);
+  } catch {
+  }
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS knowledge_chunk_embeddings (
+      chunk_id INTEGER PRIMARY KEY REFERENCES knowledge_chunks(id) ON DELETE CASCADE,
+      model_id TEXT NOT NULL,
+      dim INTEGER NOT NULL,
+      vec BLOB NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_kc_emb_model ON knowledge_chunk_embeddings(model_id);
+  `);
+}
+function upsertChunkEmbedding(db, chunkId, vec, modelId, dim) {
+  db.prepare(
+    `INSERT OR REPLACE INTO knowledge_chunk_embeddings (chunk_id, model_id, dim, vec, created_at)
+     VALUES (?, ?, ?, ?, datetime('now'))`
+  ).run(chunkId, modelId, dim, float32ToBlob(vec));
+}
+function chunkEmbedText(heading, content) {
+  const h = (heading ?? "").trim();
+  const c = (content ?? "").trim();
+  return h ? `${h}. ${c}` : c;
+}
+async function embedMissingChunks(db, opts = {}) {
+  return runEmbedSweep(
+    db,
+    {
+      embeddingTable: "knowledge_chunk_embeddings",
+      idCol: "chunk_id",
+      metaTable: "knowledge_meta",
+      sourceLabel: "knowledge_chunk",
+      selectMissing: (d, cursor, model, batchSize) => {
+        const rows = model ? d.prepare(
+          `SELECT c.id AS id, c.heading AS heading, c.content AS content
+                 FROM knowledge_chunks c
+                 WHERE c.id > ?
+                   AND NOT EXISTS (
+                     SELECT 1 FROM knowledge_chunk_embeddings e
+                     WHERE e.chunk_id = c.id AND e.model_id = ? AND e.dim = ?
+                   )
+                 ORDER BY c.id LIMIT ?`
+        ).all(cursor, model.modelId, model.dim, batchSize) : d.prepare(
+          `SELECT c.id AS id, c.heading AS heading, c.content AS content
+                 FROM knowledge_chunks c
+                 WHERE c.id > ?
+                   AND NOT EXISTS (
+                     SELECT 1 FROM knowledge_chunk_embeddings e WHERE e.chunk_id = c.id
+                   )
+                 ORDER BY c.id LIMIT ?`
+        ).all(cursor, batchSize);
+        return rows.map((r) => ({ id: r.id, text: chunkEmbedText(r.heading, r.content) }));
+      }
+    },
+    opts
+  );
+}
+var init_knowledge_db = __esm({
+  "src/knowledge-db.ts"() {
+    "use strict";
+    init_db_driver();
+    init_config();
+    init_memory_vector();
+    init_memory_embed_sweep();
+  }
+});
+
+// src/knowledge-indexer.ts
+var knowledge_indexer_exports = {};
+__export(knowledge_indexer_exports, {
+  buildCrossReferences: () => buildCrossReferences,
+  categorizeFile: () => categorizeFile,
+  discoverMarkdownFiles: () => discoverMarkdownFiles,
+  getKnowledgePaths: () => getKnowledgePaths,
+  indexAllKnowledge: () => indexAllKnowledge,
+  indexIfStale: () => indexIfStale,
+  isKnowledgeStale: () => isKnowledgeStale,
+  parseCRTable: () => parseCRTable,
+  parseCorrections: () => parseCorrections,
+  parseIncidents: () => parseIncidents,
+  parseSchemaMismatches: () => parseSchemaMismatches,
+  parseSections: () => parseSections,
+  parseVRTable: () => parseVRTable
+});
+import { createHash as createHash5 } from "crypto";
+import { readFileSync as readFileSync13, readdirSync as readdirSync3, statSync as statSync4, existsSync as existsSync17 } from "fs";
+import { resolve as resolve7, relative as relative2, basename as basename4, extname } from "path";
+function getKnowledgePaths() {
+  const resolved = getResolvedPaths();
+  const config = getConfig();
+  const root = getProjectRoot();
+  return {
+    /** .claude/ directory at project root (config-driven) */
+    claudeDir: resolved.claudeDir,
+    /** Claude memory directory (user-level, project-scoped, config-driven) */
+    memoryDir: resolved.memoryDir,
+    /** Plans directory (config-driven) */
+    plansDir: resolved.plansDir,
+    /** Docs directory (config-driven) */
+    docsDir: resolved.docsDir,
+    /** Knowledge database path (config-driven) */
+    knowledgeDbPath: resolved.knowledgeDbPath,
+    /** Project root */
+    projectRoot: root,
+    /** Project name */
+    projectName: config.project.name
+  };
+}
+function discoverMarkdownFiles(baseDir) {
+  const files = [];
+  function walk(dir) {
+    try {
+      const entries = readdirSync3(dir, { withFileTypes: true });
+      for (const entry of entries) {
+        const fullPath = resolve7(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name === "archive" && dir.includes("session-state")) continue;
+          if (entry.name === "archive" && dir.includes("status")) continue;
+          if (entry.name === "node_modules") continue;
+          walk(fullPath);
+        } else if (entry.isFile() && extname(entry.name) === ".md") {
+          files.push(fullPath);
+        }
+      }
+    } catch {
+    }
+  }
+  walk(baseDir);
+  return files;
+}
+function categorizeFile(filePath) {
+  const paths = getKnowledgePaths();
+  if (filePath.startsWith(paths.plansDir)) return "plan";
+  if (filePath.startsWith(paths.docsDir)) {
+    const relFromDocs = relative2(paths.docsDir, filePath).replace(/\\/g, "/").toLowerCase();
+    if (relFromDocs.startsWith("plans/")) return "plan";
+    if (relFromDocs.includes("architecture")) return "architecture";
+    if (relFromDocs.includes("security")) return "security";
+    if (relFromDocs.includes("deployment")) return "deployment";
+    if (relFromDocs.includes("testing")) return "testing";
+    if (relFromDocs.includes("database")) return "database-docs";
+    if (relFromDocs.includes("audits") || relFromDocs.includes("audit")) return "audit";
+    if (relFromDocs.includes("analysis")) return "analysis";
+    if (relFromDocs.includes("development-intelligence")) return "dev-intelligence";
+    if (relFromDocs.includes("reports")) return "reports";
+    if (relFromDocs.includes("strategy")) return "strategy";
+    return "docs";
+  }
+  const claudeDirName = getConfig().conventions?.claudeDirName ?? ".claude";
+  if (filePath.includes(`${claudeDirName}/projects/`) && filePath.includes("/memory/")) return "memory";
+  const rel = relative2(paths.claudeDir, filePath).replace(/\\/g, "/");
+  const firstDir = rel.split("/")[0];
+  const knownCategories = getConfig().conventions?.knowledgeCategories ?? [
+    "patterns",
+    "commands",
+    "incidents",
+    "reference",
+    "protocols",
+    "checklists",
+    "playbooks",
+    "critical",
+    "scripts",
+    "status",
+    "templates",
+    "loop-state",
+    "session-state",
+    "agents"
+  ];
+  if (knownCategories.includes(firstDir)) return firstDir;
+  return "root";
+}
+function hashContent(content) {
+  return createHash5("sha256").update(content).digest("hex");
+}
+function parseCRTable(content) {
+  const rules = [];
+  for (const line of content.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("|")) continue;
+    const cells = trimmed.split("|").slice(1, -1).map((c) => c.trim());
+    if (cells.length < 3) continue;
+    if (!/^CR-\d+$/.test(cells[0])) continue;
+    rules.push({
+      rule_id: cells[0],
+      rule_text: cells[1],
+      vr_type: cells[2],
+      reference_path: (cells[3] ?? "").replace(/^\[|\]$/g, "").replace(/\(.*\)/, "").trim()
+    });
+  }
+  return rules;
+}
+function parseVRTable(content) {
+  const types = [];
+  const tableRegex = /\|\s*(VR-[\w-]+)\s*\|\s*`([^`]+)`\s*\|\s*([^|]+)\|\s*([^|]+)\|/g;
+  let match;
+  while ((match = tableRegex.exec(content)) !== null) {
+    types.push({
+      vr_type: match[1].trim(),
+      command: match[2].trim(),
+      expected: match[3].trim(),
+      use_when: match[4].trim()
+    });
+  }
+  return types;
+}
+function parseIncidents(content) {
+  const incidents = [];
+  const tableRegex = /\|\s*(\d+)\s*\|\s*([^|]+)\|\s*([^|]+)\|\s*([^|]+)\|\s*([^|]+)\|/g;
+  let match;
+  while ((match = tableRegex.exec(content)) !== null) {
+    const num = parseInt(match[1].trim(), 10);
+    if (isNaN(num) || num === 0) continue;
+    incidents.push({
+      incident_num: num,
+      date: match[2].trim(),
+      type: match[3].trim(),
+      gap_found: match[4].trim(),
+      prevention: match[5].trim()
+    });
+  }
+  return incidents;
+}
+function parseSchemaMismatches(content) {
+  const mismatches = [];
+  const sectionMatch = content.match(/### Known Schema Mismatches[\s\S]*?(?=\n##\s|\n---\n|$)/);
+  if (!sectionMatch) return mismatches;
+  const section = sectionMatch[0];
+  const rowRegex = /\|\s*(\w+)\s*\|\s*(\w+)\s*\|\s*(\w+)\s*\|/g;
+  let match;
+  while ((match = rowRegex.exec(section)) !== null) {
+    if (match[1] === "Table" || match[2] === "WRONG" || match[1].startsWith("-")) continue;
+    mismatches.push({
+      table_name: match[1].trim(),
+      wrong_column: match[2].trim(),
+      correct_column: match[3].trim()
+    });
+  }
+  return mismatches;
+}
+function parseSections(content, _filePath) {
+  if (!content.trim()) return [];
+  const sections = [];
+  const lines = content.split("\n");
+  let currentHeading = "";
+  let currentContent = [];
+  let currentStart = 1;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const headingMatch = line.match(/^(#{2,3})\s+(.+)/);
+    if (headingMatch) {
+      if (currentContent.length > 0) {
+        sections.push({
+          heading: currentHeading,
+          content: currentContent.join("\n").trim(),
+          line_start: currentStart,
+          line_end: i
+        });
+      }
+      currentHeading = headingMatch[2].trim();
+      currentContent = [];
+      currentStart = i + 1;
+    } else {
+      currentContent.push(line);
+    }
+  }
+  if (currentContent.length > 0) {
+    sections.push({
+      heading: currentHeading,
+      content: currentContent.join("\n").trim(),
+      line_start: currentStart,
+      line_end: lines.length
+    });
+  }
+  return sections;
+}
+function parseCorrections(content) {
+  const entries = [];
+  const entryRegex = /### (\d{4}-\d{2}-\d{2}) - ([^\n]+)\n([\s\S]*?)(?=\n### |\n## |$)/g;
+  let match;
+  while ((match = entryRegex.exec(content)) !== null) {
+    const block = match[0];
+    const date = match[1];
+    const title = match[2];
+    const wrong = block.match(/\*\*Wrong\*\*:\s*(.+)/)?.[1] || "";
+    const correction = block.match(/\*\*Correction\*\*:\s*(.+)/)?.[1] || "";
+    const rule = block.match(/\*\*Rule\*\*:\s*(.+)/)?.[1] || "";
+    const cr = block.match(/\*\*CR\*\*:\s*(CR-\d+)/)?.[1];
+    entries.push({ date, title, wrong, correction, rule, cr_rule: cr });
+  }
+  return entries;
+}
+function extractTitle(content, filePath) {
+  const h1Match = content.match(/^#\s+(.+)/m);
+  if (h1Match) return h1Match[1].trim();
+  return basename4(filePath, ".md");
+}
+function extractDescription(content) {
+  const fmMatch = content.match(/^---\s*\n[\s\S]*?description:\s*"?([^"\n]+)"?\s*\n[\s\S]*?---/);
+  if (fmMatch) return fmMatch[1].trim();
+  const lines = content.split("\n");
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed && !trimmed.startsWith("#") && !trimmed.startsWith("---") && !trimmed.startsWith("|") && trimmed.length > 20) {
+      return trimmed.substring(0, 200);
+    }
+  }
+  return null;
+}
+function buildCrossReferences(db) {
+  let edgeCount = 0;
+  const insertEdge = db.prepare(
+    "INSERT OR IGNORE INTO knowledge_edges (source_type, source_id, target_type, target_id, edge_type) VALUES (?, ?, ?, ?, ?)"
+  );
+  const rules = db.prepare("SELECT rule_id, vr_type, reference_path FROM knowledge_rules LIMIT 10000").all();
+  for (const rule of rules) {
+    if (rule.vr_type && rule.vr_type !== "VR-*") {
+      const vrTypes = rule.vr_type.split(/[,\s]+/).filter((v) => v.startsWith("VR-"));
+      for (const vr of vrTypes) {
+        insertEdge.run("cr", rule.rule_id, "vr", vr, "enforced_by");
+        edgeCount++;
+      }
+    }
+    if (rule.reference_path) {
+      const patternName = basename4(rule.reference_path, ".md");
+      insertEdge.run("cr", rule.rule_id, "pattern", patternName, "references");
+      edgeCount++;
+    }
+  }
+  const incidents = db.prepare("SELECT incident_num, cr_added FROM knowledge_incidents WHERE cr_added IS NOT NULL LIMIT 10000").all();
+  for (const inc of incidents) {
+    if (inc.cr_added) {
+      const crIds = inc.cr_added.match(/CR-\d+/g) || [];
+      for (const crId of crIds) {
+        insertEdge.run("incident", String(inc.incident_num), "cr", crId, "caused");
+        edgeCount++;
+      }
+    }
+  }
+  const chunks = db.prepare("SELECT id, content, metadata FROM knowledge_chunks LIMIT 100000").all();
+  for (const chunk of chunks) {
+    const text = chunk.content;
+    const crRefs = text.match(/CR-\d+/g);
+    if (crRefs) {
+      for (const cr of [...new Set(crRefs)]) {
+        insertEdge.run("chunk", String(chunk.id), "cr", cr, "references");
+        edgeCount++;
+      }
+    }
+    const vrRefs = text.match(/VR-[\w-]+/g);
+    if (vrRefs) {
+      for (const vr of [...new Set(vrRefs)]) {
+        insertEdge.run("chunk", String(chunk.id), "vr", vr, "references");
+        edgeCount++;
+      }
+    }
+    const incRefs = text.match(/Incident #(\d+)/gi);
+    if (incRefs) {
+      for (const ref of incRefs) {
+        const numMatch = ref.match(/\d+/);
+        if (numMatch) {
+          insertEdge.run("chunk", String(chunk.id), "incident", numMatch[0], "references");
+          edgeCount++;
+        }
+      }
+    }
+  }
+  return edgeCount;
+}
+function indexAllKnowledge(db) {
+  const stats = { filesIndexed: 0, chunksCreated: 0, edgesCreated: 0, indexedPaths: [] };
+  const paths = getKnowledgePaths();
+  const insertDoc = db.prepare(
+    "INSERT INTO knowledge_documents (file_path, category, title, description, content_hash, indexed_at, indexed_at_epoch) VALUES (?, ?, ?, ?, ?, ?, ?)"
+  );
+  const insertChunk = db.prepare(
+    "INSERT INTO knowledge_chunks (document_id, chunk_type, heading, content, line_start, line_end, metadata) VALUES (?, ?, ?, ?, ?, ?, ?)"
+  );
+  const insertRule = db.prepare(
+    "INSERT OR IGNORE INTO knowledge_rules (rule_id, rule_text, vr_type, reference_path) VALUES (?, ?, ?, ?)"
+  );
+  const insertVR = db.prepare(
+    "INSERT OR IGNORE INTO knowledge_verifications (vr_type, command, expected, use_when, catches, category) VALUES (?, ?, ?, ?, ?, ?)"
+  );
+  const insertIncident = db.prepare(
+    "INSERT OR IGNORE INTO knowledge_incidents (incident_num, date, type, gap_found, prevention) VALUES (?, ?, ?, ?, ?)"
+  );
+  const insertMismatch = db.prepare(
+    "INSERT INTO knowledge_schema_mismatches (table_name, wrong_column, correct_column, source) VALUES (?, ?, ?, ?)"
+  );
+  const defaultSource = getConfig().conventions?.knowledgeSourceFiles?.[0] ?? "CLAUDE.md";
+  const files = discoverMarkdownFiles(paths.claudeDir);
+  try {
+    const memFiles = discoverMarkdownFiles(paths.memoryDir);
+    files.push(...memFiles);
+  } catch {
+  }
+  if (existsSync17(paths.plansDir)) {
+    const planFiles = discoverMarkdownFiles(paths.plansDir);
+    files.push(...planFiles);
+  }
+  if (existsSync17(paths.docsDir)) {
+    const excludePatterns = getConfig().conventions?.excludePatterns ?? ["/ARCHIVE/", "/SESSION-HISTORY/"];
+    const docsFiles = discoverMarkdownFiles(paths.docsDir).filter((f) => !f.includes("/plans/") && !excludePatterns.some((p) => f.includes(p)));
+    files.push(...docsFiles);
+  }
+  const now = /* @__PURE__ */ new Date();
+  const nowIso2 = now.toISOString();
+  const nowEpoch = now.getTime();
+  const transaction = db.transaction(() => {
+    db.exec("DROP TRIGGER IF EXISTS kc_fts_delete");
+    db.exec("DROP TRIGGER IF EXISTS kc_fts_update");
+    db.exec("DELETE FROM knowledge_edges");
+    db.exec("DELETE FROM knowledge_fts");
+    db.exec("DELETE FROM knowledge_chunks");
+    db.exec("DELETE FROM knowledge_documents");
+    db.exec("DELETE FROM knowledge_rules");
+    db.exec("DELETE FROM knowledge_verifications");
+    db.exec("DELETE FROM knowledge_incidents");
+    db.exec("DELETE FROM knowledge_schema_mismatches");
+    try {
+      db.exec(`
+        CREATE TRIGGER IF NOT EXISTS kc_fts_insert AFTER INSERT ON knowledge_chunks BEGIN
+          INSERT INTO knowledge_fts(rowid, heading, content, chunk_type, file_path)
+          SELECT new.id, new.heading, new.content, new.chunk_type, kd.file_path
+          FROM knowledge_documents kd WHERE kd.id = new.document_id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS kc_fts_delete AFTER DELETE ON knowledge_chunks BEGIN
+          INSERT INTO knowledge_fts(knowledge_fts, rowid, heading, content, chunk_type, file_path)
+          SELECT 'delete', old.id, old.heading, old.content, old.chunk_type, kd.file_path
+          FROM knowledge_documents kd WHERE kd.id = old.document_id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS kc_fts_update AFTER UPDATE ON knowledge_chunks BEGIN
+          INSERT INTO knowledge_fts(knowledge_fts, rowid, heading, content, chunk_type, file_path)
+          SELECT 'delete', old.id, old.heading, old.content, old.chunk_type, kd.file_path
+          FROM knowledge_documents kd WHERE kd.id = old.document_id;
+          INSERT INTO knowledge_fts(rowid, heading, content, chunk_type, file_path)
+          SELECT new.id, new.heading, new.content, new.chunk_type, kd.file_path
+          FROM knowledge_documents kd WHERE kd.id = new.document_id;
+        END;
+      `);
+    } catch {
+    }
+    for (const filePath of files) {
+      if (!existsSync17(filePath)) continue;
+      const content = readFileSync13(filePath, "utf-8");
+      const hash = hashContent(content);
+      const relPath = filePath.startsWith(paths.claudeDir) ? relative2(paths.claudeDir, filePath) : filePath.startsWith(paths.plansDir) ? "plans/" + relative2(paths.plansDir, filePath) : filePath.startsWith(paths.docsDir) ? "docs/" + relative2(paths.docsDir, filePath) : filePath.startsWith(paths.memoryDir) ? `memory/${relative2(paths.memoryDir, filePath)}` : basename4(filePath);
+      const category = categorizeFile(filePath);
+      const title = extractTitle(content, filePath);
+      const description = extractDescription(content);
+      const result = insertDoc.run(relPath, category, title, description, hash, nowIso2, nowEpoch);
+      const docId = result.lastInsertRowid;
+      stats.filesIndexed++;
+      stats.indexedPaths.push(filePath);
+      const sections = parseSections(content, filePath);
+      for (const section of sections) {
+        if (section.content.length > 10) {
+          insertChunk.run(docId, "section", section.heading, section.content, section.line_start, section.line_end, "{}");
+          stats.chunksCreated++;
+        }
+      }
+      const fileName = basename4(filePath);
+      const fileNameLower = fileName.toLowerCase();
+      const relPathLower = relPath.toLowerCase();
+      const claudeMdName = basename4(getResolvedPaths().claudeMdPath).toLowerCase();
+      if (fileNameLower === claudeMdName || relPathLower.includes(claudeMdName)) {
+        const crRules = parseCRTable(content);
+        for (const rule of crRules) {
+          insertRule.run(rule.rule_id, rule.rule_text, rule.vr_type, rule.reference_path);
+          insertChunk.run(docId, "rule", rule.rule_id, `${rule.rule_text} | VR: ${rule.vr_type}`, null, null, JSON.stringify({ cr_id: rule.rule_id, vr_type: rule.vr_type }));
+          stats.chunksCreated++;
+        }
+        const vrTypes = parseVRTable(content);
+        for (const vr of vrTypes) {
+          insertVR.run(vr.vr_type, vr.command, vr.expected, vr.use_when, vr.catches || null, vr.category || "core");
+        }
+        const mismatches = parseSchemaMismatches(content);
+        for (const m of mismatches) {
+          insertMismatch.run(m.table_name, m.wrong_column, m.correct_column, defaultSource);
+          insertChunk.run(docId, "mismatch", m.table_name, `${m.table_name}: ${m.wrong_column} -> ${m.correct_column}`, null, null, JSON.stringify({ table: m.table_name }));
+          stats.chunksCreated++;
+        }
+      }
+      if (fileNameLower === "incident-log.md") {
+        const incidents = parseIncidents(content);
+        for (const inc of incidents) {
+          insertIncident.run(inc.incident_num, inc.date, inc.type, inc.gap_found, inc.prevention);
+          insertChunk.run(docId, "incident", `Incident #${inc.incident_num}`, `${inc.type}: ${inc.gap_found} | Prevention: ${inc.prevention}`, null, null, JSON.stringify({ incident_num: inc.incident_num }));
+          stats.chunksCreated++;
+        }
+      }
+      if (fileNameLower === "vr-verification-reference.md") {
+        const vrTypes = parseVRTable(content);
+        for (const vr of vrTypes) {
+          insertVR.run(vr.vr_type, vr.command, vr.expected, vr.use_when, vr.catches || null, vr.category || null);
+        }
+      }
+      if (category === "commands" && fileName !== "_shared-preamble.md") {
+        const cmdName = basename4(filePath, ".md");
+        insertChunk.run(docId, "command", cmdName, content.substring(0, 1e3), 1, null, JSON.stringify({ command_name: cmdName }));
+        stats.chunksCreated++;
+      }
+      if (category === "plan") {
+        const planItemRegex = /^###\s+(P\d+-\d+):\s+(.+)$/gm;
+        let planMatch;
+        while ((planMatch = planItemRegex.exec(content)) !== null) {
+          insertChunk.run(docId, "pattern", planMatch[1], `${planMatch[1]}: ${planMatch[2]}`, null, null, JSON.stringify({ plan_item_id: planMatch[1] }));
+          stats.chunksCreated++;
+        }
+        const statusMatch = content.match(/# IMPLEMENTATION STATUS[\s\S]*?\n(?=\n#[^#]|\n---|$)/);
+        if (statusMatch) {
+          insertChunk.run(docId, "section", "IMPLEMENTATION STATUS", statusMatch[0], null, null, "{}");
+          stats.chunksCreated++;
+        }
+        const fileRefRegex = /(?:src|scripts)\/[\w\-\/]+\.(?:ts|tsx|sql|md)/g;
+        const fileRefs = [...new Set(content.match(fileRefRegex) || [])];
+        if (fileRefs.length > 0) {
+          const fileRefsChunk = fileRefs.join("\n");
+          insertChunk.run(docId, "section", "Referenced Files", fileRefsChunk, null, null, JSON.stringify({ file_refs: fileRefs }));
+          stats.chunksCreated++;
+        }
+      }
+      if (fileNameLower === CORRECTIONS_FILENAME) {
+        const corrections = parseCorrections(content);
+        for (const c of corrections) {
+          insertChunk.run(
+            docId,
+            "section",
+            `Correction: ${c.title}`,
+            `Wrong: ${c.wrong}
+Correction: ${c.correction}
+Rule: ${c.rule}`,
+            null,
+            null,
+            JSON.stringify({ is_correction: true, date: c.date, cr_rule: c.cr_rule })
+          );
+          stats.chunksCreated++;
+          if (c.cr_rule) {
+            db.prepare("INSERT OR IGNORE INTO knowledge_edges (source_type, source_id, target_type, target_id, edge_type) VALUES (?, ?, ?, ?, ?)").run("correction", c.title, "cr", c.cr_rule, "enforces");
+          }
+        }
+      }
+    }
+    const customerRules = getConfig().governance_rules ?? [];
+    const insertCustomerRule = db.prepare(
+      `INSERT OR REPLACE INTO knowledge_rules (rule_id, rule_text, vr_type, reference_path, severity, source)
+       VALUES (?, ?, ?, ?, ?, 'customer-config')`
+    );
+    for (const rule of customerRules) {
+      const namespacedId = rule.id.startsWith("customer:") ? rule.id : `customer:${rule.id}`;
+      insertCustomerRule.run(
+        namespacedId,
+        `${rule.title}: ${rule.description}`,
+        rule.vr_type ?? "VR-CUSTOM",
+        rule.reference_path ?? null,
+        rule.severity?.toUpperCase() ?? "MEDIUM"
+      );
+    }
+    stats.edgesCreated = buildCrossReferences(db);
+    const finalNow = /* @__PURE__ */ new Date();
+    const finalIso = finalNow.toISOString();
+    const finalEpoch = finalNow.getTime();
+    db.prepare("INSERT OR REPLACE INTO knowledge_meta (key, value) VALUES ('last_index_time', ?)").run(finalIso);
+    db.prepare("INSERT OR REPLACE INTO knowledge_meta (key, value) VALUES ('last_index_epoch', ?)").run(String(finalEpoch));
+    db.prepare("INSERT OR REPLACE INTO knowledge_meta (key, value) VALUES ('files_indexed', ?)").run(String(stats.filesIndexed));
+  });
+  transaction();
+  return stats;
+}
+function isKnowledgeStale(db) {
+  const lastEpoch = db.prepare("SELECT value FROM knowledge_meta WHERE key = 'last_index_epoch'").get();
+  if (!lastEpoch) return true;
+  const lastIndexTime = parseInt(lastEpoch.value, 10);
+  if (isNaN(lastIndexTime)) return true;
+  const paths = getKnowledgePaths();
+  const files = discoverMarkdownFiles(paths.claudeDir);
+  try {
+    files.push(...discoverMarkdownFiles(paths.memoryDir));
+  } catch {
+  }
+  if (existsSync17(paths.plansDir)) {
+    files.push(...discoverMarkdownFiles(paths.plansDir));
+  }
+  if (existsSync17(paths.docsDir)) {
+    const excludePatterns = getConfig().conventions?.excludePatterns ?? ["/ARCHIVE/", "/SESSION-HISTORY/"];
+    const docsFiles = discoverMarkdownFiles(paths.docsDir).filter((f) => !f.includes("/plans/") && !excludePatterns.some((p) => f.includes(p)));
+    files.push(...docsFiles);
+  }
+  for (const filePath of files) {
+    try {
+      const stat = statSync4(filePath);
+      if (stat.mtimeMs > lastIndexTime) return true;
+    } catch {
+      continue;
+    }
+  }
+  return false;
+}
+function indexIfStale(db) {
+  if (isKnowledgeStale(db)) {
+    return indexAllKnowledge(db);
+  }
+  return { filesIndexed: 0, chunksCreated: 0, edgesCreated: 0, indexedPaths: [] };
+}
+var init_knowledge_indexer = __esm({
+  "src/knowledge-indexer.ts"() {
+    "use strict";
+    init_corrections_md();
+    init_config();
+  }
+});
+
 // src/memory-render-path.ts
 function computeRenderPath(memoryDir, src, ownerOfRelPath) {
   if (!/[a-z0-9]/i.test(src.name)) {
@@ -5031,7 +5811,7 @@ var init_memory_render_path = __esm({
 });
 
 // src/memory-tombstones.ts
-import { readFileSync as readFileSync13, appendFileSync as appendFileSync3, existsSync as existsSync17 } from "fs";
+import { readFileSync as readFileSync14, appendFileSync as appendFileSync3, existsSync as existsSync18 } from "fs";
 import { join as join11 } from "path";
 function tombstoneLedgerPath(memoryDir) {
   return join11(memoryDir, TOMBSTONE_LEDGER);
@@ -5039,10 +5819,10 @@ function tombstoneLedgerPath(memoryDir) {
 function readTombstones(memoryDir) {
   const out = /* @__PURE__ */ new Map();
   const p = tombstoneLedgerPath(memoryDir);
-  if (!existsSync17(p)) return out;
+  if (!existsSync18(p)) return out;
   let raw;
   try {
-    raw = readFileSync13(p, "utf8");
+    raw = readFileSync14(p, "utf8");
   } catch {
     return out;
   }
@@ -5109,29 +5889,29 @@ var init_memory_llm = __esm({
 
 // src/memory-backup.ts
 import {
-  readdirSync as readdirSync3,
+  readdirSync as readdirSync4,
   mkdirSync as mkdirSync11,
   copyFileSync as copyFileSync2,
-  statSync as statSync4,
-  existsSync as existsSync18,
+  statSync as statSync5,
+  existsSync as existsSync19,
   rmSync as rmSync5,
-  readFileSync as readFileSync14
+  readFileSync as readFileSync15
 } from "fs";
 import { homedir as homedir10 } from "os";
-import { join as join12, resolve as resolve7 } from "path";
+import { join as join12, resolve as resolve8 } from "path";
 function backupsRoot(home = homedir10()) {
-  return resolve7(home, ".massu", "memory-backups");
+  return resolve8(home, ".massu", "memory-backups");
 }
 function backupStamp2(nowMs) {
   return new Date(nowMs).toISOString().replace(/:/g, "-");
 }
 function newestMtimeMs(dir) {
-  if (!existsSync18(dir)) return 0;
+  if (!existsSync19(dir)) return 0;
   let newest = 0;
-  for (const entry of readdirSync3(dir)) {
+  for (const entry of readdirSync4(dir)) {
     const p = join12(dir, entry);
     try {
-      const st = statSync4(p);
+      const st = statSync5(p);
       if (st.isFile() && st.mtimeMs > newest) newest = st.mtimeMs;
     } catch {
       continue;
@@ -5141,12 +5921,12 @@ function newestMtimeMs(dir) {
 }
 function listBackups(home = homedir10()) {
   const root = backupsRoot(home);
-  if (!existsSync18(root)) return [];
+  if (!existsSync19(root)) return [];
   const out = [];
-  for (const stamp of readdirSync3(root)) {
+  for (const stamp of readdirSync4(root)) {
     const dir = join12(root, stamp);
     try {
-      const st = statSync4(dir);
+      const st = statSync5(dir);
       if (!st.isDirectory()) continue;
       out.push({ stamp, dir, createdMs: st.mtimeMs });
     } catch {
@@ -5162,17 +5942,17 @@ function hasFreshBackup(memoryDir, home = homedir10()) {
   return backups[0].createdMs >= newestChange;
 }
 function takeBackup(memoryDir, nowMs, home = homedir10(), retention = DEFAULT_RETENTION2) {
-  if (!existsSync18(memoryDir)) {
+  if (!existsSync19(memoryDir)) {
     throw new BackupError(`memory directory does not exist: ${memoryDir}`);
   }
   const stamp = backupStamp2(nowMs);
   const dir = join12(backupsRoot(home), stamp);
   try {
     mkdirSync11(dir, { recursive: true, mode: 448 });
-    for (const entry of readdirSync3(memoryDir)) {
+    for (const entry of readdirSync4(memoryDir)) {
       const srcPath = join12(memoryDir, entry);
       try {
-        if (!statSync4(srcPath).isFile()) continue;
+        if (!statSync5(srcPath).isFile()) continue;
       } catch {
         continue;
       }
@@ -5242,10 +6022,10 @@ __export(memory_renderer_exports, {
   renderMemoryFiles: () => renderMemoryFiles,
   stripFrontmatter: () => stripFrontmatter
 });
-import { existsSync as existsSync19, readFileSync as readFileSync15 } from "fs";
+import { existsSync as existsSync20, readFileSync as readFileSync16 } from "fs";
 import { join as join13 } from "path";
 import { homedir as homedir11 } from "os";
-import { createHash as createHash5 } from "crypto";
+import { createHash as createHash6 } from "crypto";
 function renderMemoryFiles(db, candidates, opts) {
   const config = opts.config ?? resolveMemoryFilesConfig();
   if (!config.renderEnabled) {
@@ -5257,7 +6037,7 @@ function renderMemoryFiles(db, candidates, opts) {
   const audit = opts.audit ?? (() => {
   });
   const { memoryDir } = opts;
-  if (!existsSync19(memoryDir)) {
+  if (!existsSync20(memoryDir)) {
     return EMPTY("no_memory_dir", candidates.length);
   }
   try {
@@ -5328,8 +6108,8 @@ function renderLocked(db, candidates, o) {
       refusals.push({ name: c.name, reason: "tombstoned" });
       continue;
     }
-    if (existsSync19(absPath)) {
-      const existing = readFileSync15(absPath, "utf8");
+    if (existsSync20(absPath)) {
+      const existing = readFileSync16(absPath, "utf8");
       const fm = readMemoryFileFrontmatter(existing);
       const storeRow = db.prepare(
         `SELECT massu_authored, massu_render_mac, adopted_human_at_epoch
@@ -5487,7 +6267,7 @@ function renderLocked(db, candidates, o) {
   return { enabled: true, dryRun: false, written, refusals, indexLines, bytesWritten, ...books };
 }
 function sha256(s) {
-  return createHash5("sha256").update(s, "utf8").digest("hex");
+  return createHash6("sha256").update(s, "utf8").digest("hex");
 }
 function stripFrontmatter(content) {
   const m = content.match(/^---\n[\s\S]*?\n---\n?/);
@@ -5818,23 +6598,23 @@ var init_manifest_registry = __esm({
 });
 
 // src/detect/package-detector.ts
-import { readFileSync as readFileSync16, existsSync as existsSync20, statSync as statSync5, lstatSync, readdirSync as readdirSync4 } from "fs";
-import { join as join14, relative as relative2 } from "path";
+import { readFileSync as readFileSync17, existsSync as existsSync21, statSync as statSync6, lstatSync, readdirSync as readdirSync5 } from "fs";
+import { join as join14, relative as relative3 } from "path";
 import { parse as parseToml } from "smol-toml";
 function safeRead(path) {
   try {
-    if (!existsSync20(path)) return null;
+    if (!existsSync21(path)) return null;
     const ls = lstatSync(path);
     if (ls.isSymbolicLink()) return null;
-    const st = statSync5(path);
+    const st = statSync6(path);
     if (!st.isFile()) return null;
-    return readFileSync16(path, "utf-8");
+    return readFileSync17(path, "utf-8");
   } catch {
     return null;
   }
 }
 function normalizeRelative(root, path) {
-  const rel = relative2(root, path);
+  const rel = relative3(root, path);
   return rel.split(/[/\\]/).join("/");
 }
 function parsePackageJson(path, directory, root, warnings) {
@@ -5859,7 +6639,7 @@ function parsePackageJson(path, directory, root, warnings) {
   const peer = Object.keys(
     pkg.peerDependencies ?? {}
   );
-  const hasTs = deps.includes("typescript") || devDeps.includes("typescript") || existsSync20(join14(directory, "tsconfig.json"));
+  const hasTs = deps.includes("typescript") || devDeps.includes("typescript") || existsSync21(join14(directory, "tsconfig.json"));
   const language = hasTs ? "typescript" : "javascript";
   const scripts = Object.keys(
     pkg.scripts ?? {}
@@ -6286,13 +7066,13 @@ function detectManifestsInDir(dir, root, warnings) {
   for (const entry of getManifestRegistry2()) {
     if (!entry.pattern.startsWith("*")) {
       const path = join14(dir, entry.pattern);
-      if (!existsSync20(path)) continue;
+      if (!existsSync21(path)) continue;
       const m = entry.parse(path, dir, root, warnings);
       if (m !== null) out.push(m);
     } else {
       if (dirEntries === null) {
         try {
-          dirEntries = readdirSync4(dir);
+          dirEntries = readdirSync5(dir);
         } catch {
           dirEntries = [];
         }
@@ -6300,7 +7080,7 @@ function detectManifestsInDir(dir, root, warnings) {
       for (const fname of dirEntries) {
         if (!matchManifestPattern2(fname, entry.pattern)) continue;
         const path = join14(dir, fname);
-        if (!existsSync20(path)) continue;
+        if (!existsSync21(path)) continue;
         const m = entry.parse(path, dir, root, warnings);
         if (m !== null) out.push(m);
       }
@@ -6310,7 +7090,7 @@ function detectManifestsInDir(dir, root, warnings) {
 }
 function listSubdirs(dir) {
   try {
-    return readdirSync4(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && !IGNORED_DIRS.has(e.name)).map((e) => join14(dir, e.name));
+    return readdirSync5(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && !IGNORED_DIRS.has(e.name)).map((e) => join14(dir, e.name));
   } catch {
     return [];
   }
@@ -6321,7 +7101,7 @@ function detectPackageManifests(projectRoot) {
   manifests.push(...detectManifestsInDir(projectRoot, projectRoot, warnings));
   for (const ws of WORKSPACE_DIRS) {
     const wsRoot = join14(projectRoot, ws);
-    if (!existsSync20(wsRoot)) continue;
+    if (!existsSync21(wsRoot)) continue;
     for (const sub of listSubdirs(wsRoot)) {
       manifests.push(...detectManifestsInDir(sub, projectRoot, warnings));
       for (const sub2 of listSubdirs(sub)) {
@@ -9948,8 +10728,8 @@ var require_pattern = __commonJS({
     }
     exports.endsWithSlashGlobStar = endsWithSlashGlobStar;
     function isAffectDepthOfReadingPattern(pattern) {
-      const basename5 = path.basename(pattern);
-      return endsWithSlashGlobStar(pattern) || isStaticPattern(basename5);
+      const basename6 = path.basename(pattern);
+      return endsWithSlashGlobStar(pattern) || isStaticPattern(basename6);
     }
     exports.isAffectDepthOfReadingPattern = isAffectDepthOfReadingPattern;
     function expandPatternsWithBraceExpansion(patterns) {
@@ -9994,15 +10774,15 @@ var require_pattern = __commonJS({
     exports.removeDuplicateSlashes = removeDuplicateSlashes;
     function partitionAbsoluteAndRelative(patterns) {
       const absolute = [];
-      const relative4 = [];
+      const relative5 = [];
       for (const pattern of patterns) {
         if (isAbsolute2(pattern)) {
           absolute.push(pattern);
         } else {
-          relative4.push(pattern);
+          relative5.push(pattern);
         }
       }
-      return [absolute, relative4];
+      return [absolute, relative5];
     }
     exports.partitionAbsoluteAndRelative = partitionAbsoluteAndRelative;
     function isAbsolute2(pattern) {
@@ -10423,11 +11203,11 @@ var require_out = __commonJS({
       async.read(path, getSettings(optionsOrSettingsOrCallback), callback);
     }
     exports.stat = stat;
-    function statSync8(path, optionsOrSettings) {
+    function statSync9(path, optionsOrSettings) {
       const settings = getSettings(optionsOrSettings);
       return sync.read(path, settings);
     }
-    exports.statSync = statSync8;
+    exports.statSync = statSync9;
     function getSettings(settingsOrOptions = {}) {
       if (settingsOrOptions instanceof settings_1.default) {
         return settingsOrOptions;
@@ -11092,41 +11872,41 @@ var require_queue = __commonJS({
       queue.drained = drained;
       return queue;
       function push(value) {
-        var p = new Promise(function(resolve10, reject) {
+        var p = new Promise(function(resolve11, reject) {
           pushCb(value, function(err, result) {
             if (err) {
               reject(err);
               return;
             }
-            resolve10(result);
+            resolve11(result);
           });
         });
         p.catch(noop);
         return p;
       }
       function unshift(value) {
-        var p = new Promise(function(resolve10, reject) {
+        var p = new Promise(function(resolve11, reject) {
           unshiftCb(value, function(err, result) {
             if (err) {
               reject(err);
               return;
             }
-            resolve10(result);
+            resolve11(result);
           });
         });
         p.catch(noop);
         return p;
       }
       function drained() {
-        var p = new Promise(function(resolve10) {
+        var p = new Promise(function(resolve11) {
           process.nextTick(function() {
             if (queue.idle()) {
-              resolve10();
+              resolve11();
             } else {
               var previousDrain = queue.drain;
               queue.drain = function() {
                 if (typeof previousDrain === "function") previousDrain();
-                resolve10();
+                resolve11();
                 queue.drain = previousDrain;
               };
             }
@@ -11612,9 +12392,9 @@ var require_stream3 = __commonJS({
         });
       }
       _getStat(filepath) {
-        return new Promise((resolve10, reject) => {
+        return new Promise((resolve11, reject) => {
           this._stat(filepath, this._fsStatSettings, (error, stats) => {
-            return error === null ? resolve10(stats) : reject(error);
+            return error === null ? resolve11(stats) : reject(error);
           });
         });
       }
@@ -11638,10 +12418,10 @@ var require_async5 = __commonJS({
         this._readerStream = new stream_1.default(this._settings);
       }
       dynamic(root, options) {
-        return new Promise((resolve10, reject) => {
+        return new Promise((resolve11, reject) => {
           this._walkAsync(root, options, (error, entries) => {
             if (error === null) {
-              resolve10(entries);
+              resolve11(entries);
             } else {
               reject(error);
             }
@@ -11651,10 +12431,10 @@ var require_async5 = __commonJS({
       async static(patterns, options) {
         const entries = [];
         const stream = this._readerStream.static(patterns, options);
-        return new Promise((resolve10, reject) => {
+        return new Promise((resolve11, reject) => {
           stream.once("error", reject);
           stream.on("data", (entry) => entries.push(entry));
-          stream.once("end", () => resolve10(entries));
+          stream.once("end", () => resolve11(entries));
         });
       }
     };
@@ -12500,25 +13280,25 @@ var init_source_dir_detector = __esm({
 });
 
 // src/detect/monorepo-detector.ts
-import { readFileSync as readFileSync17, existsSync as existsSync21, statSync as statSync6, lstatSync as lstatSync2, readdirSync as readdirSync5 } from "fs";
-import { join as join15, relative as relative3 } from "path";
+import { readFileSync as readFileSync18, existsSync as existsSync22, statSync as statSync7, lstatSync as lstatSync2, readdirSync as readdirSync6 } from "fs";
+import { join as join15, relative as relative4 } from "path";
 import { parse as parseYaml3 } from "yaml";
 import { parse as parseToml2 } from "smol-toml";
 function safeReadText(path) {
   try {
-    if (!existsSync21(path)) return null;
+    if (!existsSync22(path)) return null;
     const ls = lstatSync2(path);
     if (ls.isSymbolicLink()) return null;
-    const st = statSync6(path);
+    const st = statSync7(path);
     if (!st.isFile()) return null;
-    return readFileSync17(path, "utf-8");
+    return readFileSync18(path, "utf-8");
   } catch {
     return null;
   }
 }
 function firstManifestIn(dir) {
   for (const m of MANIFEST_PRIORITY) {
-    if (existsSync21(join15(dir, m))) return m;
+    if (existsSync22(join15(dir, m))) return m;
   }
   return null;
 }
@@ -12567,14 +13347,14 @@ function pkgFromDir(root, dir) {
   const m = firstManifestIn(dir);
   if (!m) return null;
   return {
-    path: relative3(root, dir).split(/[/\\]/).join("/"),
+    path: relative4(root, dir).split(/[/\\]/).join("/"),
     name: manifestName(dir, m),
     manifest: m
   };
 }
 function listSubdirs2(dir) {
   try {
-    return readdirSync5(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && !IGNORED_DIRS2.has(e.name)).map((e) => join15(dir, e.name));
+    return readdirSync6(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && !IGNORED_DIRS2.has(e.name)).map((e) => join15(dir, e.name));
   } catch {
     return [];
   }
@@ -12583,7 +13363,7 @@ function genericWorkspaces(root) {
   const out = [];
   for (const parent of CONVENTIONAL_WORKSPACE_PARENTS) {
     const p = join15(root, parent);
-    if (!existsSync21(p)) continue;
+    if (!existsSync22(p)) continue;
     for (const sub of listSubdirs2(p)) {
       const pkg = pkgFromDir(root, sub);
       if (pkg) out.push(pkg);
@@ -12624,7 +13404,7 @@ function expandWorkspaceGlobs(root, globs) {
     const parts = pattern.split("/");
     if (parts.length === 2 && (parts[1] === "*" || parts[1] === "**")) {
       const parent = join15(root, parts[0]);
-      if (!existsSync21(parent)) continue;
+      if (!existsSync22(parent)) continue;
       for (const sub of listSubdirs2(parent)) {
         const pkg = pkgFromDir(root, sub);
         if (pkg && !seen.has(pkg.path)) {
@@ -12635,7 +13415,7 @@ function expandWorkspaceGlobs(root, globs) {
       continue;
     }
     const direct = join15(root, pattern);
-    if (existsSync21(direct)) {
+    if (existsSync22(direct)) {
       const pkg = pkgFromDir(root, direct);
       if (pkg && !seen.has(pkg.path)) {
         seen.add(pkg.path);
@@ -12646,16 +13426,16 @@ function expandWorkspaceGlobs(root, globs) {
   return out;
 }
 function hasTurbo(root) {
-  return existsSync21(join15(root, "turbo.json"));
+  return existsSync22(join15(root, "turbo.json"));
 }
 function hasNx(root) {
-  return existsSync21(join15(root, "nx.json"));
+  return existsSync22(join15(root, "nx.json"));
 }
 function hasLerna(root) {
-  return existsSync21(join15(root, "lerna.json"));
+  return existsSync22(join15(root, "lerna.json"));
 }
 function hasBazel(root) {
-  return existsSync21(join15(root, "WORKSPACE")) || existsSync21(join15(root, "WORKSPACE.bazel")) || existsSync21(join15(root, "MODULE.bazel"));
+  return existsSync22(join15(root, "WORKSPACE")) || existsSync22(join15(root, "WORKSPACE.bazel")) || existsSync22(join15(root, "MODULE.bazel"));
 }
 function detectMonorepo(projectRoot) {
   const nested = [];
@@ -12862,7 +13642,7 @@ var init_vr_command_map = __esm({
 });
 
 // src/detect/domain-inferrer.ts
-import { existsSync as existsSync22, readdirSync as readdirSync6 } from "fs";
+import { existsSync as existsSync23, readdirSync as readdirSync7 } from "fs";
 import { join as join16 } from "path";
 function titleCase(s) {
   if (!s) return s;
@@ -12884,9 +13664,9 @@ function topLevelSrcSubdirs(root, sourceDirs) {
   const seen = /* @__PURE__ */ new Set();
   for (const rel of effective) {
     const abs = join16(root, rel);
-    if (!existsSync22(abs)) continue;
+    if (!existsSync23(abs)) continue;
     try {
-      for (const e of readdirSync6(abs, { withFileTypes: true })) {
+      for (const e of readdirSync7(abs, { withFileTypes: true })) {
         if (!e.isDirectory()) continue;
         if (IGNORED_SUBDIRS.has(e.name)) continue;
         seen.add(e.name);
@@ -12971,8 +13751,8 @@ var init_domain_inferrer = __esm({
 });
 
 // src/detect/regex-fallback.ts
-import { existsSync as existsSync23, readdirSync as readdirSync7, readFileSync as readFileSync18, statSync as statSync7 } from "fs";
-import { resolve as resolve8, join as join17, basename as basename4 } from "path";
+import { existsSync as existsSync24, readdirSync as readdirSync8, readFileSync as readFileSync19, statSync as statSync8 } from "fs";
+import { resolve as resolve9, join as join17, basename as basename5 } from "path";
 function introspectPython(detection, projectRoot) {
   const sourceDir = resolveSourceDir(detection, "python", projectRoot);
   if (!sourceDir) return null;
@@ -13138,10 +13918,10 @@ function resolveSourceDir(detection, lang, projectRoot) {
   const list = info?.source_dirs ?? [];
   if (list.length > 0) {
     const first = list[0];
-    const abs = resolve8(projectRoot, first);
-    return existsSync23(abs) ? abs : null;
+    const abs = resolve9(projectRoot, first);
+    return existsSync24(abs) ? abs : null;
   }
-  return existsSync23(projectRoot) ? projectRoot : null;
+  return existsSync24(projectRoot) ? projectRoot : null;
 }
 function sampleFiles(dir, nameRegex, pathFilter) {
   const out = [];
@@ -13151,7 +13931,7 @@ function sampleFiles(dir, nameRegex, pathFilter) {
     if (depth > MAX_DIR_DEPTH) continue;
     let entries;
     try {
-      entries = readdirSync7(path);
+      entries = readdirSync8(path);
     } catch {
       continue;
     }
@@ -13164,7 +13944,7 @@ function sampleFiles(dir, nameRegex, pathFilter) {
       const child = join17(path, entry);
       let st;
       try {
-        st = statSync7(child);
+        st = statSync8(child);
       } catch {
         continue;
       }
@@ -13184,9 +13964,9 @@ function sampleFiles(dir, nameRegex, pathFilter) {
 }
 function readSafe(path) {
   try {
-    const st = statSync7(path);
+    const st = statSync8(path);
     if (st.size > MAX_FILE_BYTES) return null;
-    return readFileSync18(path, "utf-8");
+    return readFileSync19(path, "utf-8");
   } catch {
     return null;
   }
@@ -13213,7 +13993,7 @@ function relativeTo(projectRoot, absPath) {
   if (absPath.startsWith(projectRoot + "/")) {
     return absPath.slice(projectRoot.length + 1);
   }
-  return basename4(absPath);
+  return basename5(absPath);
 }
 var PY_AUTH_DEP_PATTERN, PY_DJANGO_AUTH_PATTERN, PY_API_PREFIX_PATTERN, PY_TEST_ASYNC_PATTERN, MAX_FILE_BYTES, MAX_SAMPLES_PER_ADAPTER, MAX_DIR_DEPTH;
 var init_regex_fallback = __esm({
@@ -13439,7 +14219,7 @@ __export(drift_exports, {
   computeFingerprint: () => computeFingerprint,
   detectDrift: () => detectDrift
 });
-import { createHash as createHash6 } from "crypto";
+import { createHash as createHash7 } from "crypto";
 function summarizeDetection(det) {
   const languages = Array.from(new Set(det.manifests.map((m) => m.language))).sort();
   const frameworks = {};
@@ -13470,7 +14250,7 @@ function summarizeDetection(det) {
 function computeFingerprint(det) {
   const data = summarizeDetection(det);
   const stable = JSON.stringify(data, Object.keys(data).sort());
-  return createHash6("sha256").update(stable).digest("hex");
+  return createHash7("sha256").update(stable).digest("hex");
 }
 function stringOf(v) {
   if (typeof v === "string") return v;
@@ -14128,8 +14908,8 @@ init_memory_file_ingest();
 init_config();
 init_corrections_md();
 init_db_driver();
-import { readFileSync as readFileSync19, existsSync as existsSync24 } from "fs";
-import { dirname as dirname13, join as join18, resolve as resolve9 } from "path";
+import { readFileSync as readFileSync20, existsSync as existsSync25 } from "fs";
+import { dirname as dirname13, join as join18, resolve as resolve10 } from "path";
 import { parse as parseYaml4 } from "yaml";
 
 // src/capability-advisor.ts
@@ -14477,14 +15257,49 @@ function startRecallWarmUp() {
   if (process.env.MASSU_RECALL_WARMUP === "0") return false;
   try {
     const recall = join18(dirname13(fileURLToPath3(import.meta.url)), "memory-recall.js");
-    if (!existsSync24(recall)) return false;
+    if (!existsSync25(recall)) return false;
     spawn(process.execPath, [recall, "--warm-cache"], { detached: true, stdio: "ignore" }).unref();
     return true;
   } catch {
     return false;
   }
 }
+var knowledgeReindexStarted = false;
+function startKnowledgeReindex(knowledgeDbPath) {
+  if (process.env.MASSU_KNOWLEDGE_REINDEX === "0") return false;
+  if (!existsSync25(knowledgeDbPath)) return false;
+  try {
+    const self = fileURLToPath3(import.meta.url);
+    if (!self.endsWith(".js")) return false;
+    spawn(process.execPath, [self, "--reindex-knowledge"], { detached: true, stdio: "ignore" }).unref();
+    return true;
+  } catch (err) {
+    recordHookFailure("session-start:knowledge-reindex-spawn", err);
+    return false;
+  }
+}
+async function runKnowledgeReindex() {
+  const { getKnowledgeDb: getKnowledgeDb2 } = await Promise.resolve().then(() => (init_knowledge_db(), knowledge_db_exports));
+  const { isKnowledgeStale: isKnowledgeStale2, indexAllKnowledge: indexAllKnowledge2 } = await Promise.resolve().then(() => (init_knowledge_indexer(), knowledge_indexer_exports));
+  const db = getKnowledgeDb2();
+  try {
+    if (!isKnowledgeStale2(db)) return "fresh";
+    indexAllKnowledge2(db);
+    return "rebuilt";
+  } finally {
+    db.close();
+  }
+}
 async function main() {
+  if (process.argv.includes("--reindex-knowledge")) {
+    try {
+      await runKnowledgeReindex();
+      process.exit(0);
+    } catch (err) {
+      recordHookFailure("session-start:knowledge-reindex", err);
+      process.exit(1);
+    }
+  }
   try {
     const input = await readStdin();
     const hookInput = JSON.parse(input);
@@ -14532,6 +15347,7 @@ Session memory, code intelligence, and governance are now active.
         }
       } catch (_renderErr) {
       }
+      knowledgeReindexStarted = startKnowledgeReindex(getResolvedPaths().knowledgeDbPath);
       const context = await buildContext(db, session_id, source ?? "startup", tokenBudget, session?.task_id ?? null);
       if (context.trim()) {
         process.stdout.write(context);
@@ -14660,7 +15476,7 @@ async function buildContext(db, sessionId, source, tokenBudget, taskId) {
   }
   try {
     const knowledgeDbPath = getResolvedPaths().knowledgeDbPath;
-    if (existsSync24(knowledgeDbPath)) {
+    if (existsSync25(knowledgeDbPath)) {
       const kdb = openDatabase2(knowledgeDbPath, { readonly: true, selfHeal: false });
       try {
         const stats = kdb.prepare(
@@ -14672,7 +15488,7 @@ async function buildContext(db, sessionId, source, tokenBudget, taskId) {
           if (ageHours > 24) {
             sections.push({
               text: `### Knowledge Index Status
-Index has ${stats.doc_count} documents, last indexed ${ageHours}h ago. Consider re-indexing.
+Index has ${stats.doc_count} documents, last indexed ${ageHours}h ago. ${knowledgeReindexStarted ? "A background rebuild has started; it replaces the index when it finishes." : "Not rebuilding automatically (MASSU_KNOWLEDGE_REINDEX=0 or no bundle); a massu_knowledge_* tool call rebuilds it."}
 `,
               importance: 3
             });
@@ -14735,23 +15551,23 @@ async function getGitBranch() {
   }
 }
 function readStdin() {
-  return new Promise((resolve10) => {
+  return new Promise((resolve11) => {
     let data = "";
     process.stdin.setEncoding("utf-8");
     process.stdin.on("data", (chunk) => {
       data += chunk;
     });
-    process.stdin.on("end", () => resolve10(data));
-    setTimeout(() => resolve10(data), 3e3);
+    process.stdin.on("end", () => resolve11(data));
+    setTimeout(() => resolve11(data), 3e3);
   });
 }
 async function buildDriftBanner() {
   try {
     if (process.env.MASSU_DRIFT_QUIET === "1") return "";
     if (watcherIsLiveAndFresh()) return "";
-    const configPath = resolve9(process.cwd(), "massu.config.yaml");
-    if (!existsSync24(configPath)) return "";
-    const content = readFileSync19(configPath, "utf-8");
+    const configPath = resolve10(process.cwd(), "massu.config.yaml");
+    if (!existsSync25(configPath)) return "";
+    const content = readFileSync20(configPath, "utf-8");
     const parsed = parseYaml4(content);
     if (!parsed || typeof parsed !== "object") return "";
     const det = parsed.detection;
@@ -14795,17 +15611,17 @@ function getMemoryDir() {
 function loadCorrectionsPreventionRules() {
   try {
     const correctionsFile = correctionsPath(getResolvedPaths().memoryDir);
-    if (!existsSync24(correctionsFile)) return [];
-    return parseCorrectionRules(readFileSync19(correctionsFile, "utf-8"));
+    if (!existsSync25(correctionsFile)) return [];
+    return parseCorrectionRules(readFileSync20(correctionsFile, "utf-8"));
   } catch (_e) {
     return [];
   }
 }
 function readWatchStateRaw(cwd) {
   try {
-    const path = resolve9(cwd, ".massu", "watch-state.json");
-    if (!existsSync24(path)) return null;
-    const obj = JSON.parse(readFileSync19(path, "utf-8"));
+    const path = resolve10(cwd, ".massu", "watch-state.json");
+    if (!existsSync25(path)) return null;
+    const obj = JSON.parse(readFileSync20(path, "utf-8"));
     if (!obj || typeof obj !== "object") return null;
     return obj;
   } catch {
@@ -14852,6 +15668,8 @@ if (isDirectInvocation(import.meta.url)) {
   main();
 }
 export {
+  runKnowledgeReindex,
+  startKnowledgeReindex,
   startRecallWarmUp
 };
 /*! Bundled license information:

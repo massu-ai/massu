@@ -10,6 +10,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > redistributed under the **Apache License 2.0**. Full license + NOTICE:
 > `packages/core/assets/embedder/MODEL-LICENSE`.
 
+## [2.6.3] - 2026-12-15
+
+### Security
+
+- **Dependencies updated to close 29 published security advisories.** The package no longer depends on
+  `tar`, which nothing in massu used (it carried 23 advisories). `protobufjs`, which the local embedding
+  model pulls in, moves to 7.6.6. Development-only packages `cross-spawn` and `minimatch` move to their
+  fixed releases. Nothing about how massu behaves changes.
+
 ## [2.6.2] - 2026-12-15
 
 ### Changed

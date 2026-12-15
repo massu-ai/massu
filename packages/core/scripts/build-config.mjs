@@ -41,7 +41,6 @@ export const EXTERNALS = Object.freeze([
   'fsevents',
   'web-tree-sitter',
   'tweetnacl',
-  'tar',
   'smol-toml',
   'vscode-languageserver-protocol',
   'onnxruntime-web',

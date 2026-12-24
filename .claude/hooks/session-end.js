@@ -26,6 +26,25 @@ var __copyProps = (to, from, except, desc) => {
 };
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
+// src/lib/memory-path.ts
+function encodeMemoryDirName(projectRoot) {
+  return projectRoot.replace(/\//g, "-");
+}
+var init_memory_path = __esm({
+  "src/lib/memory-path.ts"() {
+    "use strict";
+  }
+});
+
+// src/lib/corrections-md.ts
+var CORRECTIONS_FILENAME;
+var init_corrections_md = __esm({
+  "src/lib/corrections-md.ts"() {
+    "use strict";
+    CORRECTIONS_FILENAME = "corrections.md";
+  }
+});
+
 // src/credentials.ts
 import { homedir } from "os";
 import { resolve } from "path";
@@ -91,515 +110,6 @@ var init_credentials = __esm({
     MASSU_ENV_API_KEY = "MASSU_API_KEY";
     MASSU_ENV_CLOUD_ENDPOINT = "MASSU_CLOUD_ENDPOINT";
     DEFAULT_CLOUD_ENDPOINT = "https://api.massu.ai/v1";
-  }
-});
-
-// src/lib/fileLock.ts
-import { mkdirSync as mkdirSync2, readFileSync as readFileSync2, rmSync as rmSync2, writeFileSync as writeFileSync2 } from "fs";
-import { dirname } from "path";
-import * as lockfile from "proper-lockfile";
-function readLockHolderPid(lockPath) {
-  try {
-    const raw = readFileSync2(`${lockPath}.pid`, "utf-8").trim();
-    const pid = Number.parseInt(raw, 10);
-    if (!Number.isFinite(pid) || pid <= 0) return null;
-    return pid;
-  } catch {
-    return null;
-  }
-}
-function busyWaitSync(ms) {
-  if (typeof SharedArrayBuffer === "undefined" || typeof Atomics === "undefined") {
-    throw new Error(
-      `withFileLockSync requires SharedArrayBuffer + Atomics for its retry-loop wait. This Node runtime does not provide them \u2014 refusing to fall back to a CPU spinloop. If you hit this in a sandboxed serverless env, the fix is to perform the lock-protected operation in a host runtime that supports Atomics.`
-    );
-  }
-  const sab = new SharedArrayBuffer(4);
-  const view = new Int32Array(sab);
-  Atomics.wait(view, 0, 0, ms);
-}
-function withFileLockSync(lockPath, fn, opts = {}) {
-  mkdirSync2(dirname(lockPath), { recursive: true });
-  const staleMs = opts.staleMs ?? 3e4;
-  const blockMs = opts.retries === 0 ? 0 : opts.blockMs ?? 3e4;
-  const pollIntervalMs = opts.pollIntervalMs ?? 100;
-  const now = opts.now ?? Date.now;
-  const sleep2 = opts.sleep ?? busyWaitSync;
-  const makeBusyError = opts.errorFactory ?? ((path, pid, retrySeconds, code) => new FileLockBusyError(path, pid, retrySeconds, code));
-  let release = null;
-  const deadline = now() + blockMs;
-  for (; ; ) {
-    try {
-      release = lockfile.lockSync(lockPath, {
-        stale: staleMs,
-        retries: 0,
-        realpath: false
-      });
-      try {
-        writeFileSync2(`${lockPath}.pid`, String(process.pid), "utf-8");
-      } catch {
-      }
-      break;
-    } catch (err) {
-      const e = err;
-      const code = e.code;
-      if (code !== "ELOCKED" && code !== "EBUSY") {
-        throw err;
-      }
-      if (now() >= deadline) {
-        const holderPid = readLockHolderPid(lockPath);
-        const remainingMs = Math.max(0, deadline - now());
-        const retryAfterSeconds = blockMs === 0 ? Math.round(staleMs / 1e3) : Math.round(remainingMs / 1e3);
-        throw makeBusyError(lockPath, holderPid, retryAfterSeconds, code);
-      }
-      sleep2(pollIntervalMs);
-    }
-  }
-  try {
-    return fn();
-  } finally {
-    try {
-      if (release) release();
-    } catch {
-    }
-    try {
-      rmSync2(`${lockPath}.pid`, { force: true });
-    } catch {
-    }
-  }
-}
-var FileLockBusyError;
-var init_fileLock = __esm({
-  "src/lib/fileLock.ts"() {
-    "use strict";
-    FileLockBusyError = class extends Error {
-      constructor(lockPath, holderPid, retryAfterSeconds, causeCode) {
-        const pidPart = holderPid != null ? `(PID=${holderPid})` : "(PID=unknown)";
-        super(`File lock at ${lockPath} held by another process ${pidPart} \u2014 try again in ${retryAfterSeconds}s`);
-        this.lockPath = lockPath;
-        this.holderPid = holderPid;
-        this.retryAfterSeconds = retryAfterSeconds;
-        this.causeCode = causeCode;
-        this.name = "FileLockBusyError";
-      }
-      lockPath;
-      holderPid;
-      retryAfterSeconds;
-      causeCode;
-    };
-  }
-});
-
-// src/lib/sqlite-loader.ts
-import { createRequire } from "module";
-import { spawnSync } from "child_process";
-import { accessSync, appendFileSync, chmodSync as chmodSync2, constants as fsConstants, existsSync as existsSync2, mkdirSync as mkdirSync3 } from "fs";
-import { dirname as dirname2, join } from "path";
-function isNativeAbiError(err) {
-  const code = err?.code;
-  if (code === "ERR_DLOPEN_FAILED") return true;
-  const msg = err instanceof Error ? err.message : String(err);
-  return /NODE_MODULE_VERSION/.test(msg) || /was compiled against a different Node\.js version/.test(msg) || /ERR_DLOPEN_FAILED/.test(msg) || /\.node\b/.test(msg) && /dlopen|invalid ELF|mach-o|image not found|no such file|not a valid Win32/i.test(msg);
-}
-function loadBetterSqlite3(opts = {}) {
-  if (_testCtor) return _testCtor;
-  if (opts.fresh) bustNativeCache();
-  return req("better-sqlite3");
-}
-function bustNativeCache() {
-  try {
-    const cache = req.cache;
-    if (!cache) return;
-    for (const key of Object.keys(cache)) {
-      if (/better[-_]sqlite3|better_sqlite3\.node|[\\/]bindings[\\/]/.test(key)) {
-        delete cache[key];
-      }
-    }
-  } catch {
-  }
-}
-function openDatabase(dbPath, opts = {}) {
-  const { selfHeal: selfHealOpt = true, ...ctorOpts } = opts;
-  const selfHeal = selfHealOpt && process.env.MASSU_HOOK_RUNTIME !== "1";
-  const Ctor = loadBetterSqlite3();
-  try {
-    return new Ctor(dbPath, ctorOpts);
-  } catch (err) {
-    if (!isNativeAbiError(err)) {
-      throw err;
-    }
-    if (!selfHeal) {
-      recordHealEvent({ phase: "skipped", reason: "self-heal-disabled", abiTo: process.versions.modules });
-      throw new MemoryEngineUnusableError("abi-mismatch", detailOf(err));
-    }
-    const result = (_testHeal ?? attemptNativeHeal)(err);
-    if (!result.healed && !result.contended) {
-      throw new MemoryEngineUnusableError(result.reason ?? "heal-failed", result.detail ?? detailOf(err));
-    }
-    try {
-      const FreshCtor = loadBetterSqlite3({ fresh: true });
-      return new FreshCtor(dbPath, ctorOpts);
-    } catch (retryErr) {
-      throw new MemoryEngineUnusableError("heal-failed", detailOf(retryErr));
-    }
-  }
-}
-function attemptNativeHeal(err) {
-  const start = Date.now();
-  const abiTo = process.versions.modules;
-  const abiFrom = parseAbiFrom(err);
-  let pkgDir;
-  try {
-    pkgDir = dirname2(req.resolve("better-sqlite3/package.json"));
-  } catch {
-    recordHealEvent({ phase: "skipped", reason: "not-resolvable", abiFrom, abiTo });
-    return { healed: false, reason: "missing", abiFrom, abiTo, detail: "better-sqlite3 not resolvable" };
-  }
-  if (!isWritable(pkgDir)) {
-    recordHealEvent({ phase: "skipped", reason: "dir-not-writable", abiFrom, abiTo });
-    return { healed: false, reason: "heal-failed", abiFrom, abiTo, detail: `install dir not writable: ${pkgDir}` };
-  }
-  recordHealEvent({ phase: "attempt", reason: "abi-mismatch", abiFrom, abiTo });
-  try {
-    return withFileLockSync(
-      join(credentialsDir(), "native-heal.lock"),
-      () => runRebuild(pkgDir, abiFrom, abiTo, start),
-      { blockMs: 6e4, staleMs: 3e5 }
-    );
-  } catch (lockErr) {
-    const detail = lockErr instanceof Error ? lockErr.message : String(lockErr);
-    recordHealEvent({ phase: "failed", reason: "heal-failed", abiFrom, abiTo, detail: `lock: ${detail}` });
-    return { healed: false, contended: true, reason: "heal-failed", abiFrom, abiTo, detail: `heal lock contended: ${detail}` };
-  }
-}
-function runRebuild(pkgDir, abiFrom, abiTo, start) {
-  try {
-    const FreshCtor = loadBetterSqlite3({ fresh: true });
-    new FreshCtor(":memory:").close();
-    const res2 = {
-      healed: true,
-      abiFrom,
-      abiTo,
-      durationMs: Date.now() - start,
-      detail: "already healed by a concurrent process"
-    };
-    recordHealEvent({ phase: "success", reason: "already-healed", abiFrom, abiTo, durationMs: res2.durationMs });
-    return res2;
-  } catch (probeErr) {
-    if (!isNativeAbiError(probeErr)) {
-      return { healed: false, reason: "heal-failed", abiFrom, abiTo, durationMs: Date.now() - start, detail: detailOf(probeErr) };
-    }
-  }
-  const prebuildBin = resolveLocalBin(pkgDir, "prebuild-install");
-  if (prebuildBin) {
-    const r2 = spawnSync(process.execPath, [prebuildBin], {
-      cwd: pkgDir,
-      encoding: "utf-8",
-      timeout: 12e4
-    });
-    if (r2.status === 0) {
-      const res2 = { healed: true, method: "prebuild-install", abiFrom, abiTo, durationMs: Date.now() - start };
-      recordHealEvent({ phase: "success", reason: "abi-mismatch", ...res2 });
-      return res2;
-    }
-  }
-  const gypBin = resolveNodeGypBin();
-  if (gypBin && hasCompiler()) {
-    const r2 = spawnSync(process.execPath, [gypBin, "rebuild", "--release"], {
-      cwd: pkgDir,
-      encoding: "utf-8",
-      timeout: 3e5
-    });
-    if (r2.status === 0) {
-      const res2 = { healed: true, method: "node-gyp", abiFrom, abiTo, durationMs: Date.now() - start };
-      recordHealEvent({ phase: "success", reason: "abi-mismatch", ...res2 });
-      return res2;
-    }
-  }
-  const res = {
-    healed: false,
-    reason: "heal-failed",
-    abiFrom,
-    abiTo,
-    durationMs: Date.now() - start,
-    detail: prebuildBin ? "prebuild-install failed; node-gyp fallback unavailable or failed" : "no prebuild-install bin resolvable"
-  };
-  recordHealEvent({ phase: "failed", reason: "heal-failed", abiFrom, abiTo, durationMs: res.durationMs });
-  return res;
-}
-function recordHealEvent(event) {
-  try {
-    const rec = {
-      ts: (/* @__PURE__ */ new Date()).toISOString(),
-      node: process.versions.node,
-      platform: process.platform,
-      arch: process.arch,
-      ...event
-    };
-    const dir = credentialsDir();
-    mkdirSync3(dir, { recursive: true });
-    const file = join(dir, "native-heal-events.jsonl");
-    appendFileSync(file, JSON.stringify(rec) + "\n", "utf-8");
-    try {
-      chmodSync2(file, 384);
-    } catch {
-    }
-  } catch {
-  }
-}
-function parseAbiFrom(err) {
-  const msg = err instanceof Error ? err.message : String(err ?? "");
-  const m = /NODE_MODULE_VERSION (\d+)/.exec(msg);
-  if (m && /^\d+$/.test(m[1])) return m[1];
-  return void 0;
-}
-function detailOf(err) {
-  const msg = err instanceof Error ? err.message : String(err);
-  return msg.slice(0, 300);
-}
-function isWritable(dir) {
-  try {
-    accessSync(dir, fsConstants.W_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-function resolveLocalBin(pkgDir, name) {
-  const candidates = [
-    join(pkgDir, "node_modules", ".bin", name),
-    // nested install
-    join(pkgDir, "..", ".bin", name),
-    // hoisted (node_modules/.bin)
-    join(pkgDir, "..", "..", "node_modules", ".bin", name)
-    // workspace hoist
-  ];
-  for (const c of candidates) {
-    if (existsSync2(c)) return c;
-  }
-  return void 0;
-}
-function resolveNodeGypBin() {
-  try {
-    return req.resolve("node-gyp/bin/node-gyp.js");
-  } catch {
-    return void 0;
-  }
-}
-function hasCompiler() {
-  for (const cc of ["cc", "clang", "gcc"]) {
-    try {
-      const r2 = spawnSync(cc, ["--version"], { encoding: "utf-8", timeout: 5e3 });
-      if (r2.status === 0) return true;
-    } catch {
-    }
-  }
-  return false;
-}
-var req, NATIVE_DB_REMEDY, MemoryEngineUnusableError, _testCtor, _testHeal;
-var init_sqlite_loader = __esm({
-  "src/lib/sqlite-loader.ts"() {
-    "use strict";
-    init_credentials();
-    init_fileLock();
-    req = createRequire(import.meta.url);
-    NATIVE_DB_REMEDY = "Run 'massu heal' to rebuild the database engine for your Node version, then restart your MCP client / Claude Code.";
-    MemoryEngineUnusableError = class extends Error {
-      reason;
-      remedy;
-      detail;
-      constructor(reason, detail) {
-        super(
-          `Massu memory engine is unusable (${reason}). ${NATIVE_DB_REMEDY}` + (detail ? ` [${detail}]` : "")
-        );
-        this.name = "MemoryEngineUnusableError";
-        this.reason = reason;
-        this.remedy = NATIVE_DB_REMEDY;
-        this.detail = detail;
-      }
-    };
-    _testCtor = null;
-    _testHeal = null;
-  }
-});
-
-// src/db-driver.ts
-import { createRequire as createRequire2 } from "module";
-import { closeSync, existsSync as existsSync3, mkdirSync as mkdirSync4, mkdtempSync, openSync, readFileSync as readFileSync3, rmSync as rmSync3, fsyncSync } from "fs";
-import { tmpdir } from "os";
-import { dirname as dirname3, join as join2 } from "path";
-function resolveDbEngine() {
-  return process.env[DB_ENGINE_ENV] === "better-sqlite3" ? "better-sqlite3" : DEFAULT_DB_ENGINE;
-}
-function resolveBusyTimeoutMs() {
-  const raw = process.env[DB_BUSY_TIMEOUT_ENV];
-  if (raw === void 0 || raw === "") return DEFAULT_BUSY_TIMEOUT_MS;
-  const n = Number(raw);
-  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : DEFAULT_BUSY_TIMEOUT_MS;
-}
-function nodeSqliteCtor() {
-  if (!_nodeCtor) _nodeCtor = req2("node:sqlite").DatabaseSync;
-  return _nodeCtor;
-}
-function plainRow(row) {
-  if (row == null || typeof row !== "object") return row;
-  return { ...row };
-}
-function openNodeSqlite(dbPath, opts) {
-  const Ctor = nodeSqliteCtor();
-  const raw = new Ctor(dbPath, {
-    open: true,
-    readOnly: !!opts.readonly,
-    // FAITHFULNESS: better-sqlite3's ACTUAL default is foreign_keys=ON (empirically
-    // verified — SQLite's own default is OFF, but bs3 enables it). massu was written +
-    // tested against that default, so the adapter must match it, or a store that relies
-    // on FK-ON-by-default (without an explicit pragma) would silently lose enforcement.
-    // Explicit `foreign_keys=OFF/ON` pragmas (e.g. memory-db bulk ops) still override.
-    enableForeignKeyConstraints: true,
-    allowExtension: false
-  });
-  raw.exec(`PRAGMA busy_timeout = ${resolveBusyTimeoutMs()}`);
-  let savepointSeq = 0;
-  const wrapStmt = (sql) => {
-    const st = raw.prepare(sql);
-    return {
-      run: (...p) => {
-        const r2 = st.run(...p);
-        return {
-          changes: typeof r2.changes === "bigint" ? Number(r2.changes) : r2.changes,
-          lastInsertRowid: r2.lastInsertRowid
-        };
-      },
-      get: (...p) => plainRow(st.get(...p)),
-      all: (...p) => st.all(...p).map(plainRow)
-    };
-  };
-  const pragma = (source, options) => {
-    const s = String(source).trim();
-    if (s.includes("=")) {
-      raw.exec(`PRAGMA ${s}`);
-      return void 0;
-    }
-    const rows = raw.prepare(`PRAGMA ${s}`).all().map(plainRow);
-    if (options?.simple) {
-      const first = rows[0];
-      return first ? Object.values(first)[0] : void 0;
-    }
-    return rows;
-  };
-  const transaction = (fn) => {
-    const make = (begin) => (...args) => {
-      const nested = raw.isTransaction;
-      const name = `msp_${savepointSeq++}`;
-      if (nested) raw.exec(`SAVEPOINT ${name}`);
-      else raw.exec(begin);
-      try {
-        const out = fn(...args);
-        if (nested) raw.exec(`RELEASE ${name}`);
-        else raw.exec("COMMIT");
-        return out;
-      } catch (e) {
-        if (nested) {
-          raw.exec(`ROLLBACK TO ${name}`);
-          raw.exec(`RELEASE ${name}`);
-        } else {
-          raw.exec("ROLLBACK");
-        }
-        throw e;
-      }
-    };
-    const run = make("BEGIN");
-    return Object.assign(run, {
-      deferred: run,
-      immediate: make("BEGIN IMMEDIATE"),
-      exclusive: make("BEGIN EXCLUSIVE")
-    });
-  };
-  const serialize = () => {
-    if (raw.isTransaction) {
-      throw new Error(
-        "db-driver: .serialize() (node:sqlite engine) cannot run inside an open transaction \u2014 VACUUM is forbidden in a transaction. Serialize before BEGIN, or use MASSU_DB_ENGINE=better-sqlite3 for mid-transaction snapshots."
-      );
-    }
-    const dir = mkdtempSync(join2(tmpdir(), "massu-serialize-"));
-    const out = join2(dir, "snapshot.db");
-    try {
-      raw.exec(`VACUUM INTO '${out.replace(/'/g, "''")}'`);
-      const fd = openSync(out, "r");
-      try {
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
-      }
-      return readFileSync3(out);
-    } finally {
-      rmSync3(dir, { recursive: true, force: true });
-    }
-  };
-  const handle = {
-    prepare: (sql) => wrapStmt(sql),
-    exec: (sql) => raw.exec(sql),
-    pragma,
-    transaction,
-    serialize,
-    close: () => raw.close()
-  };
-  return handle;
-}
-function openBetterSqlite3(dbPath, opts) {
-  const db = openDatabase(dbPath, opts);
-  db.exec(`PRAGMA busy_timeout = ${resolveBusyTimeoutMs()}`);
-  return db;
-}
-function ensureParentDirForWritableOpen(dbPath, opts) {
-  if (opts.readonly) return;
-  if (dbPath === "" || dbPath === ":memory:" || dbPath.startsWith("file:")) return;
-  const dir = dirname3(dbPath);
-  if (!existsSync3(dir)) mkdirSync4(dir, { recursive: true });
-}
-function openDatabase2(dbPath, opts = {}) {
-  ensureParentDirForWritableOpen(dbPath, opts);
-  const db = resolveDbEngine() === "better-sqlite3" ? openBetterSqlite3(dbPath, opts) : openNodeSqlite(dbPath, opts);
-  createNewDatabasesIncremental(db, opts);
-  return db;
-}
-function createNewDatabasesIncremental(db, opts) {
-  if (opts.readonly) return;
-  if (db.pragma("page_count", { simple: true }) === 0) {
-    db.exec("PRAGMA auto_vacuum = INCREMENTAL");
-  }
-}
-var req2, DEFAULT_DB_ENGINE, DB_ENGINE_ENV, DEFAULT_BUSY_TIMEOUT_MS, DB_BUSY_TIMEOUT_ENV, _nodeCtor;
-var init_db_driver = __esm({
-  "src/db-driver.ts"() {
-    "use strict";
-    init_sqlite_loader();
-    init_sqlite_loader();
-    req2 = createRequire2(import.meta.url);
-    DEFAULT_DB_ENGINE = "node-sqlite";
-    DB_ENGINE_ENV = "MASSU_DB_ENGINE";
-    DEFAULT_BUSY_TIMEOUT_MS = 5e3;
-    DB_BUSY_TIMEOUT_ENV = "MASSU_DB_BUSY_TIMEOUT_MS";
-    _nodeCtor = null;
-  }
-});
-
-// src/lib/memory-path.ts
-function encodeMemoryDirName(projectRoot) {
-  return projectRoot.replace(/\//g, "-");
-}
-var init_memory_path = __esm({
-  "src/lib/memory-path.ts"() {
-    "use strict";
-  }
-});
-
-// src/lib/corrections-md.ts
-var CORRECTIONS_FILENAME;
-var init_corrections_md = __esm({
-  "src/lib/corrections-md.ts"() {
-    "use strict";
-    CORRECTIONS_FILENAME = "corrections.md";
   }
 });
 
@@ -768,8 +278,8 @@ var init_config_memory_schema = __esm({
 });
 
 // src/config.ts
-import { resolve as resolve2, dirname as dirname4 } from "path";
-import { existsSync as existsSync4, readFileSync as readFileSync4 } from "fs";
+import { resolve as resolve2, dirname } from "path";
+import { existsSync as existsSync2, readFileSync as readFileSync2 } from "fs";
 import { homedir as homedir2 } from "os";
 import { parse as parseYaml } from "yaml";
 import { z as z2 } from "zod";
@@ -777,22 +287,22 @@ function findProjectRoot() {
   const cwd = process.cwd();
   let dir = cwd;
   while (true) {
-    if (existsSync4(resolve2(dir, "massu.config.yaml"))) {
+    if (existsSync2(resolve2(dir, "massu.config.yaml"))) {
       return dir;
     }
-    const parent = dirname4(dir);
+    const parent = dirname(dir);
     if (parent === dir) break;
     dir = parent;
   }
   dir = cwd;
   while (true) {
-    if (existsSync4(resolve2(dir, "package.json"))) {
+    if (existsSync2(resolve2(dir, "package.json"))) {
       return dir;
     }
-    if (existsSync4(resolve2(dir, ".git"))) {
+    if (existsSync2(resolve2(dir, ".git"))) {
       return dir;
     }
-    const parent = dirname4(dir);
+    const parent = dirname(dir);
     if (parent === dir) break;
     dir = parent;
   }
@@ -809,8 +319,8 @@ function getConfig() {
   const root = getProjectRoot();
   const configPath = resolve2(root, "massu.config.yaml");
   let rawYaml = {};
-  if (existsSync4(configPath)) {
-    const content = readFileSync4(configPath, "utf-8");
+  if (existsSync2(configPath)) {
+    const content = readFileSync2(configPath, "utf-8");
     rawYaml = parseYaml(content) ?? {};
   }
   const result = RawConfigSchema.safeParse(rawYaml);
@@ -1383,6 +893,496 @@ var init_config = __esm({
     _config = null;
     _resolvedApiKeySource = "none";
     _projectRoot = null;
+  }
+});
+
+// src/lib/fileLock.ts
+import { mkdirSync as mkdirSync2, readFileSync as readFileSync3, rmSync as rmSync2, writeFileSync as writeFileSync2 } from "fs";
+import { dirname as dirname2 } from "path";
+import * as lockfile from "proper-lockfile";
+function readLockHolderPid(lockPath) {
+  try {
+    const raw = readFileSync3(`${lockPath}.pid`, "utf-8").trim();
+    const pid = Number.parseInt(raw, 10);
+    if (!Number.isFinite(pid) || pid <= 0) return null;
+    return pid;
+  } catch {
+    return null;
+  }
+}
+function busyWaitSync(ms) {
+  if (typeof SharedArrayBuffer === "undefined" || typeof Atomics === "undefined") {
+    throw new Error(
+      `withFileLockSync requires SharedArrayBuffer + Atomics for its retry-loop wait. This Node runtime does not provide them \u2014 refusing to fall back to a CPU spinloop. If you hit this in a sandboxed serverless env, the fix is to perform the lock-protected operation in a host runtime that supports Atomics.`
+    );
+  }
+  const sab = new SharedArrayBuffer(4);
+  const view = new Int32Array(sab);
+  Atomics.wait(view, 0, 0, ms);
+}
+function withFileLockSync(lockPath, fn, opts = {}) {
+  mkdirSync2(dirname2(lockPath), { recursive: true });
+  const staleMs = opts.staleMs ?? 3e4;
+  const blockMs = opts.retries === 0 ? 0 : opts.blockMs ?? 3e4;
+  const pollIntervalMs = opts.pollIntervalMs ?? 100;
+  const now = opts.now ?? Date.now;
+  const sleep2 = opts.sleep ?? busyWaitSync;
+  const makeBusyError = opts.errorFactory ?? ((path, pid, retrySeconds, code) => new FileLockBusyError(path, pid, retrySeconds, code));
+  let release = null;
+  const deadline = now() + blockMs;
+  for (; ; ) {
+    try {
+      release = lockfile.lockSync(lockPath, {
+        stale: staleMs,
+        retries: 0,
+        realpath: false
+      });
+      try {
+        writeFileSync2(`${lockPath}.pid`, String(process.pid), "utf-8");
+      } catch {
+      }
+      break;
+    } catch (err) {
+      const e = err;
+      const code = e.code;
+      if (code !== "ELOCKED" && code !== "EBUSY") {
+        throw err;
+      }
+      if (now() >= deadline) {
+        const holderPid = readLockHolderPid(lockPath);
+        const remainingMs = Math.max(0, deadline - now());
+        const retryAfterSeconds = blockMs === 0 ? Math.round(staleMs / 1e3) : Math.round(remainingMs / 1e3);
+        throw makeBusyError(lockPath, holderPid, retryAfterSeconds, code);
+      }
+      sleep2(pollIntervalMs);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      if (release) release();
+    } catch {
+    }
+    try {
+      rmSync2(`${lockPath}.pid`, { force: true });
+    } catch {
+    }
+  }
+}
+var FileLockBusyError;
+var init_fileLock = __esm({
+  "src/lib/fileLock.ts"() {
+    "use strict";
+    FileLockBusyError = class extends Error {
+      constructor(lockPath, holderPid, retryAfterSeconds, causeCode) {
+        const pidPart = holderPid != null ? `(PID=${holderPid})` : "(PID=unknown)";
+        super(`File lock at ${lockPath} held by another process ${pidPart} \u2014 try again in ${retryAfterSeconds}s`);
+        this.lockPath = lockPath;
+        this.holderPid = holderPid;
+        this.retryAfterSeconds = retryAfterSeconds;
+        this.causeCode = causeCode;
+        this.name = "FileLockBusyError";
+      }
+      lockPath;
+      holderPid;
+      retryAfterSeconds;
+      causeCode;
+    };
+  }
+});
+
+// src/lib/sqlite-loader.ts
+import { createRequire } from "module";
+import { spawnSync } from "child_process";
+import { accessSync, appendFileSync, chmodSync as chmodSync2, constants as fsConstants, existsSync as existsSync3, mkdirSync as mkdirSync3 } from "fs";
+import { dirname as dirname3, join } from "path";
+function isNativeAbiError(err) {
+  const code = err?.code;
+  if (code === "ERR_DLOPEN_FAILED") return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /NODE_MODULE_VERSION/.test(msg) || /was compiled against a different Node\.js version/.test(msg) || /ERR_DLOPEN_FAILED/.test(msg) || /\.node\b/.test(msg) && /dlopen|invalid ELF|mach-o|image not found|no such file|not a valid Win32/i.test(msg);
+}
+function loadBetterSqlite3(opts = {}) {
+  if (_testCtor) return _testCtor;
+  if (opts.fresh) bustNativeCache();
+  return req("better-sqlite3");
+}
+function bustNativeCache() {
+  try {
+    const cache = req.cache;
+    if (!cache) return;
+    for (const key of Object.keys(cache)) {
+      if (/better[-_]sqlite3|better_sqlite3\.node|[\\/]bindings[\\/]/.test(key)) {
+        delete cache[key];
+      }
+    }
+  } catch {
+  }
+}
+function openDatabase(dbPath, opts = {}) {
+  const { selfHeal: selfHealOpt = true, ...ctorOpts } = opts;
+  const selfHeal = selfHealOpt && process.env.MASSU_HOOK_RUNTIME !== "1";
+  const Ctor = loadBetterSqlite3();
+  try {
+    return new Ctor(dbPath, ctorOpts);
+  } catch (err) {
+    if (!isNativeAbiError(err)) {
+      throw err;
+    }
+    if (!selfHeal) {
+      recordHealEvent({ phase: "skipped", reason: "self-heal-disabled", abiTo: process.versions.modules });
+      throw new MemoryEngineUnusableError("abi-mismatch", detailOf(err));
+    }
+    const result = (_testHeal ?? attemptNativeHeal)(err);
+    if (!result.healed && !result.contended) {
+      throw new MemoryEngineUnusableError(result.reason ?? "heal-failed", result.detail ?? detailOf(err));
+    }
+    try {
+      const FreshCtor = loadBetterSqlite3({ fresh: true });
+      return new FreshCtor(dbPath, ctorOpts);
+    } catch (retryErr) {
+      throw new MemoryEngineUnusableError("heal-failed", detailOf(retryErr));
+    }
+  }
+}
+function attemptNativeHeal(err) {
+  const start = Date.now();
+  const abiTo = process.versions.modules;
+  const abiFrom = parseAbiFrom(err);
+  let pkgDir;
+  try {
+    pkgDir = dirname3(req.resolve("better-sqlite3/package.json"));
+  } catch {
+    recordHealEvent({ phase: "skipped", reason: "not-resolvable", abiFrom, abiTo });
+    return { healed: false, reason: "missing", abiFrom, abiTo, detail: "better-sqlite3 not resolvable" };
+  }
+  if (!isWritable(pkgDir)) {
+    recordHealEvent({ phase: "skipped", reason: "dir-not-writable", abiFrom, abiTo });
+    return { healed: false, reason: "heal-failed", abiFrom, abiTo, detail: `install dir not writable: ${pkgDir}` };
+  }
+  recordHealEvent({ phase: "attempt", reason: "abi-mismatch", abiFrom, abiTo });
+  try {
+    return withFileLockSync(
+      join(credentialsDir(), "native-heal.lock"),
+      () => runRebuild(pkgDir, abiFrom, abiTo, start),
+      { blockMs: 6e4, staleMs: 3e5 }
+    );
+  } catch (lockErr) {
+    const detail = lockErr instanceof Error ? lockErr.message : String(lockErr);
+    recordHealEvent({ phase: "failed", reason: "heal-failed", abiFrom, abiTo, detail: `lock: ${detail}` });
+    return { healed: false, contended: true, reason: "heal-failed", abiFrom, abiTo, detail: `heal lock contended: ${detail}` };
+  }
+}
+function runRebuild(pkgDir, abiFrom, abiTo, start) {
+  try {
+    const FreshCtor = loadBetterSqlite3({ fresh: true });
+    new FreshCtor(":memory:").close();
+    const res2 = {
+      healed: true,
+      abiFrom,
+      abiTo,
+      durationMs: Date.now() - start,
+      detail: "already healed by a concurrent process"
+    };
+    recordHealEvent({ phase: "success", reason: "already-healed", abiFrom, abiTo, durationMs: res2.durationMs });
+    return res2;
+  } catch (probeErr) {
+    if (!isNativeAbiError(probeErr)) {
+      return { healed: false, reason: "heal-failed", abiFrom, abiTo, durationMs: Date.now() - start, detail: detailOf(probeErr) };
+    }
+  }
+  const prebuildBin = resolveLocalBin(pkgDir, "prebuild-install");
+  if (prebuildBin) {
+    const r2 = spawnSync(process.execPath, [prebuildBin], {
+      cwd: pkgDir,
+      encoding: "utf-8",
+      timeout: 12e4
+    });
+    if (r2.status === 0) {
+      const res2 = { healed: true, method: "prebuild-install", abiFrom, abiTo, durationMs: Date.now() - start };
+      recordHealEvent({ phase: "success", reason: "abi-mismatch", ...res2 });
+      return res2;
+    }
+  }
+  const gypBin = resolveNodeGypBin();
+  if (gypBin && hasCompiler()) {
+    const r2 = spawnSync(process.execPath, [gypBin, "rebuild", "--release"], {
+      cwd: pkgDir,
+      encoding: "utf-8",
+      timeout: 3e5
+    });
+    if (r2.status === 0) {
+      const res2 = { healed: true, method: "node-gyp", abiFrom, abiTo, durationMs: Date.now() - start };
+      recordHealEvent({ phase: "success", reason: "abi-mismatch", ...res2 });
+      return res2;
+    }
+  }
+  const res = {
+    healed: false,
+    reason: "heal-failed",
+    abiFrom,
+    abiTo,
+    durationMs: Date.now() - start,
+    detail: prebuildBin ? "prebuild-install failed; node-gyp fallback unavailable or failed" : "no prebuild-install bin resolvable"
+  };
+  recordHealEvent({ phase: "failed", reason: "heal-failed", abiFrom, abiTo, durationMs: res.durationMs });
+  return res;
+}
+function recordHealEvent(event) {
+  try {
+    const rec = {
+      ts: (/* @__PURE__ */ new Date()).toISOString(),
+      node: process.versions.node,
+      platform: process.platform,
+      arch: process.arch,
+      ...event
+    };
+    const dir = credentialsDir();
+    mkdirSync3(dir, { recursive: true });
+    const file = join(dir, "native-heal-events.jsonl");
+    appendFileSync(file, JSON.stringify(rec) + "\n", "utf-8");
+    try {
+      chmodSync2(file, 384);
+    } catch {
+    }
+  } catch {
+  }
+}
+function parseAbiFrom(err) {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  const m = /NODE_MODULE_VERSION (\d+)/.exec(msg);
+  if (m && /^\d+$/.test(m[1])) return m[1];
+  return void 0;
+}
+function detailOf(err) {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.slice(0, 300);
+}
+function isWritable(dir) {
+  try {
+    accessSync(dir, fsConstants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function resolveLocalBin(pkgDir, name) {
+  const candidates = [
+    join(pkgDir, "node_modules", ".bin", name),
+    // nested install
+    join(pkgDir, "..", ".bin", name),
+    // hoisted (node_modules/.bin)
+    join(pkgDir, "..", "..", "node_modules", ".bin", name)
+    // workspace hoist
+  ];
+  for (const c of candidates) {
+    if (existsSync3(c)) return c;
+  }
+  return void 0;
+}
+function resolveNodeGypBin() {
+  try {
+    return req.resolve("node-gyp/bin/node-gyp.js");
+  } catch {
+    return void 0;
+  }
+}
+function hasCompiler() {
+  for (const cc of ["cc", "clang", "gcc"]) {
+    try {
+      const r2 = spawnSync(cc, ["--version"], { encoding: "utf-8", timeout: 5e3 });
+      if (r2.status === 0) return true;
+    } catch {
+    }
+  }
+  return false;
+}
+var req, NATIVE_DB_REMEDY, MemoryEngineUnusableError, _testCtor, _testHeal;
+var init_sqlite_loader = __esm({
+  "src/lib/sqlite-loader.ts"() {
+    "use strict";
+    init_credentials();
+    init_fileLock();
+    req = createRequire(import.meta.url);
+    NATIVE_DB_REMEDY = "Run 'massu heal' to rebuild the database engine for your Node version, then restart your MCP client / Claude Code.";
+    MemoryEngineUnusableError = class extends Error {
+      reason;
+      remedy;
+      detail;
+      constructor(reason, detail) {
+        super(
+          `Massu memory engine is unusable (${reason}). ${NATIVE_DB_REMEDY}` + (detail ? ` [${detail}]` : "")
+        );
+        this.name = "MemoryEngineUnusableError";
+        this.reason = reason;
+        this.remedy = NATIVE_DB_REMEDY;
+        this.detail = detail;
+      }
+    };
+    _testCtor = null;
+    _testHeal = null;
+  }
+});
+
+// src/db-driver.ts
+import { createRequire as createRequire2 } from "module";
+import { closeSync, existsSync as existsSync4, mkdirSync as mkdirSync4, mkdtempSync, openSync, readFileSync as readFileSync4, rmSync as rmSync3, fsyncSync } from "fs";
+import { tmpdir } from "os";
+import { dirname as dirname4, join as join2 } from "path";
+function resolveDbEngine() {
+  return process.env[DB_ENGINE_ENV] === "better-sqlite3" ? "better-sqlite3" : DEFAULT_DB_ENGINE;
+}
+function resolveBusyTimeoutMs() {
+  const raw = process.env[DB_BUSY_TIMEOUT_ENV];
+  if (raw === void 0 || raw === "") return DEFAULT_BUSY_TIMEOUT_MS;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : DEFAULT_BUSY_TIMEOUT_MS;
+}
+function nodeSqliteCtor() {
+  if (!_nodeCtor) _nodeCtor = req2("node:sqlite").DatabaseSync;
+  return _nodeCtor;
+}
+function plainRow(row) {
+  if (row == null || typeof row !== "object") return row;
+  return { ...row };
+}
+function openNodeSqlite(dbPath, opts) {
+  const Ctor = nodeSqliteCtor();
+  const raw = new Ctor(dbPath, {
+    open: true,
+    readOnly: !!opts.readonly,
+    // FAITHFULNESS: better-sqlite3's ACTUAL default is foreign_keys=ON (empirically
+    // verified — SQLite's own default is OFF, but bs3 enables it). massu was written +
+    // tested against that default, so the adapter must match it, or a store that relies
+    // on FK-ON-by-default (without an explicit pragma) would silently lose enforcement.
+    // Explicit `foreign_keys=OFF/ON` pragmas (e.g. memory-db bulk ops) still override.
+    enableForeignKeyConstraints: true,
+    allowExtension: false
+  });
+  raw.exec(`PRAGMA busy_timeout = ${resolveBusyTimeoutMs()}`);
+  let savepointSeq = 0;
+  const wrapStmt = (sql) => {
+    const st = raw.prepare(sql);
+    return {
+      run: (...p) => {
+        const r2 = st.run(...p);
+        return {
+          changes: typeof r2.changes === "bigint" ? Number(r2.changes) : r2.changes,
+          lastInsertRowid: r2.lastInsertRowid
+        };
+      },
+      get: (...p) => plainRow(st.get(...p)),
+      all: (...p) => st.all(...p).map(plainRow)
+    };
+  };
+  const pragma = (source, options) => {
+    const s = String(source).trim();
+    if (s.includes("=")) {
+      raw.exec(`PRAGMA ${s}`);
+      return void 0;
+    }
+    const rows = raw.prepare(`PRAGMA ${s}`).all().map(plainRow);
+    if (options?.simple) {
+      const first = rows[0];
+      return first ? Object.values(first)[0] : void 0;
+    }
+    return rows;
+  };
+  const transaction = (fn) => {
+    const make = (begin) => (...args) => {
+      const nested = raw.isTransaction;
+      const name = `msp_${savepointSeq++}`;
+      if (nested) raw.exec(`SAVEPOINT ${name}`);
+      else raw.exec(begin);
+      try {
+        const out = fn(...args);
+        if (nested) raw.exec(`RELEASE ${name}`);
+        else raw.exec("COMMIT");
+        return out;
+      } catch (e) {
+        if (nested) {
+          raw.exec(`ROLLBACK TO ${name}`);
+          raw.exec(`RELEASE ${name}`);
+        } else {
+          raw.exec("ROLLBACK");
+        }
+        throw e;
+      }
+    };
+    const run = make("BEGIN");
+    return Object.assign(run, {
+      deferred: run,
+      immediate: make("BEGIN IMMEDIATE"),
+      exclusive: make("BEGIN EXCLUSIVE")
+    });
+  };
+  const serialize = () => {
+    if (raw.isTransaction) {
+      throw new Error(
+        "db-driver: .serialize() (node:sqlite engine) cannot run inside an open transaction \u2014 VACUUM is forbidden in a transaction. Serialize before BEGIN, or use MASSU_DB_ENGINE=better-sqlite3 for mid-transaction snapshots."
+      );
+    }
+    const dir = mkdtempSync(join2(tmpdir(), "massu-serialize-"));
+    const out = join2(dir, "snapshot.db");
+    try {
+      raw.exec(`VACUUM INTO '${out.replace(/'/g, "''")}'`);
+      const fd = openSync(out, "r");
+      try {
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      return readFileSync4(out);
+    } finally {
+      rmSync3(dir, { recursive: true, force: true });
+    }
+  };
+  const handle = {
+    prepare: (sql) => wrapStmt(sql),
+    exec: (sql) => raw.exec(sql),
+    pragma,
+    transaction,
+    serialize,
+    close: () => raw.close()
+  };
+  return handle;
+}
+function openBetterSqlite3(dbPath, opts) {
+  const db = openDatabase(dbPath, opts);
+  db.exec(`PRAGMA busy_timeout = ${resolveBusyTimeoutMs()}`);
+  return db;
+}
+function ensureParentDirForWritableOpen(dbPath, opts) {
+  if (opts.readonly) return;
+  if (dbPath === "" || dbPath === ":memory:" || dbPath.startsWith("file:")) return;
+  const dir = dirname4(dbPath);
+  if (!existsSync4(dir)) mkdirSync4(dir, { recursive: true });
+}
+function openDatabase2(dbPath, opts = {}) {
+  ensureParentDirForWritableOpen(dbPath, opts);
+  const db = resolveDbEngine() === "better-sqlite3" ? openBetterSqlite3(dbPath, opts) : openNodeSqlite(dbPath, opts);
+  createNewDatabasesIncremental(db, opts);
+  return db;
+}
+function createNewDatabasesIncremental(db, opts) {
+  if (opts.readonly) return;
+  if (db.pragma("page_count", { simple: true }) === 0) {
+    db.exec("PRAGMA auto_vacuum = INCREMENTAL");
+  }
+}
+var req2, DEFAULT_DB_ENGINE, DB_ENGINE_ENV, DEFAULT_BUSY_TIMEOUT_MS, DB_BUSY_TIMEOUT_ENV, _nodeCtor;
+var init_db_driver = __esm({
+  "src/db-driver.ts"() {
+    "use strict";
+    init_sqlite_loader();
+    init_sqlite_loader();
+    req2 = createRequire2(import.meta.url);
+    DEFAULT_DB_ENGINE = "node-sqlite";
+    DB_ENGINE_ENV = "MASSU_DB_ENGINE";
+    DEFAULT_BUSY_TIMEOUT_MS = 5e3;
+    DB_BUSY_TIMEOUT_ENV = "MASSU_DB_BUSY_TIMEOUT_MS";
+    _nodeCtor = null;
   }
 });
 
@@ -2365,6 +2365,7 @@ __export(memory_db_exports, {
   PENDING_SYNC_MAX_ITEMS: () => PENDING_SYNC_MAX_ITEMS,
   SUMMARY_VALUE_COLUMNS: () => SUMMARY_VALUE_COLUMNS,
   TOOL_COST_EVENTS_RETENTION_DAYS: () => TOOL_COST_EVENTS_RETENTION_DAYS,
+  UNSENT_PREFIX: () => UNSENT_PREFIX,
   USAGE_COUNTER_ARMED_KEY: () => USAGE_COUNTER_ARMED_KEY,
   addConversationTurn: () => addConversationTurn,
   addFailureClass: () => addFailureClass,
@@ -2409,6 +2410,7 @@ __export(memory_db_exports, {
   isEmptySummaryValue: () => isEmptySummaryValue,
   linkSessionToTask: () => linkSessionToTask,
   markRecordSuperseded: () => markRecordSuperseded,
+  markUnsent: () => markUnsent,
   memoryTableHasTemporal: () => memoryTableHasTemporal,
   mergePlanProgress: () => mergePlanProgress,
   mergeSummaryRows: () => mergeSummaryRows,
@@ -2431,10 +2433,12 @@ __export(memory_db_exports, {
   searchObservations: () => searchObservations,
   setLastProcessedLine: () => setLastProcessedLine,
   setMemoryMeta: () => setMemoryMeta,
+  settleUnsent: () => settleUnsent,
   tryAcquireMetaLease: () => tryAcquireMetaLease,
   upsertObservationEmbedding: () => upsertObservationEmbedding,
   usageWarmupElapsed: () => usageWarmupElapsed
 });
+import { randomUUID as randomUUID2 } from "crypto";
 import { basename as basename2 } from "path";
 import { existsSync as existsSync8 } from "fs";
 function sanitizeFts5Query(raw) {
@@ -2943,6 +2947,19 @@ function initMemorySchema(db) {
   addCostCol("unpriced_responses", `unpriced_responses INTEGER NOT NULL DEFAULT 0`);
   addCostCol("pricing_version", `pricing_version INTEGER NOT NULL DEFAULT 0`);
   db.exec(`
+    CREATE TABLE IF NOT EXISTS session_cost_days (
+      session_id TEXT NOT NULL,
+      day TEXT NOT NULL,
+      model TEXT NOT NULL,
+      tokens INTEGER NOT NULL DEFAULT 0,
+      cost_usd REAL NOT NULL DEFAULT 0.0,
+      priced_responses INTEGER NOT NULL DEFAULT 0,
+      unpriced_responses INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (session_id, day, model),
+      FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+    );
+  `);
+  db.exec(`
     CREATE TABLE IF NOT EXISTS feature_costs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       feature_key TEXT NOT NULL,
@@ -3373,6 +3390,14 @@ function enqueueSyncPayload(db, payload) {
     discardPendingSync(db, overflow, `over the queue limit (${PENDING_SYNC_MAX_ITEMS} items / ${PENDING_SYNC_MAX_AGE_DAYS} days)`);
   }
 }
+function markUnsent(db, sessionId) {
+  db.prepare("INSERT OR REPLACE INTO memory_meta (key, value) VALUES (?, ?)").run(UNSENT_PREFIX + sessionId, randomUUID2());
+}
+function settleUnsent(db, sessionId, token, refused) {
+  const key = UNSENT_PREFIX + sessionId;
+  if (token !== null) db.prepare("DELETE FROM memory_meta WHERE key = ? AND value = ?").run(key, token);
+  if (refused !== void 0) db.prepare("INSERT OR IGNORE INTO memory_meta (key, value) VALUES (?, ?)").run(key, `refused:${Date.now()}: ${refused}`);
+}
 function discardPendingSync(db, rows, why) {
   if (rows.length === 0) return 0;
   reportDiscard(rows.length, deletePendingRows(db, rows), why);
@@ -3558,6 +3583,9 @@ function rescueLearningFromStalePayloads(db, stale) {
       continue;
     }
     try {
+      for (const s of Array.isArray(payload.sessions) ? payload.sessions : []) {
+        if (typeof s?.local_session_id === "string") markUnsent(db, s.local_session_id);
+      }
       const promotions = Array.isArray(payload.rule_promotions) ? payload.rule_promotions : [];
       for (const p of promotions) {
         enqueueTeamPromotion(db, p);
@@ -4335,7 +4363,7 @@ function scoreFailureClasses(db, matchText, filePath, promptContext, weights) {
   }
   return bestMatch;
 }
-var MEMORY_SCHEMA_VERSION, TOOL_COST_EVENTS_RETENTION_DAYS, PENDING_SYNC_MAX_ITEMS, PENDING_SYNC_MAX_AGE_DAYS, MAX_DRAFT_TEXT_LEN, FUNNEL_EVENT_OUTBOX_CAP, _temporalColCache, NEWEST_SUMMARY_ORDER, SUMMARY_VALUE_COLUMNS, PLAN_STATUS_RANK, CONSOLIDATION_LESSON_EVIDENCE, MEMORY_FILE_TITLE_PREFIX, MEMORY_FILE_TITLE_LIKE, USAGE_COUNTER_ARMED_KEY;
+var MEMORY_SCHEMA_VERSION, TOOL_COST_EVENTS_RETENTION_DAYS, PENDING_SYNC_MAX_ITEMS, PENDING_SYNC_MAX_AGE_DAYS, UNSENT_PREFIX, MAX_DRAFT_TEXT_LEN, FUNNEL_EVENT_OUTBOX_CAP, _temporalColCache, NEWEST_SUMMARY_ORDER, SUMMARY_VALUE_COLUMNS, PLAN_STATUS_RANK, CONSOLIDATION_LESSON_EVIDENCE, MEMORY_FILE_TITLE_PREFIX, MEMORY_FILE_TITLE_LIKE, USAGE_COUNTER_ARMED_KEY;
 var init_memory_db = __esm({
   "src/memory-db.ts"() {
     "use strict";
@@ -4348,10 +4376,11 @@ var init_memory_db = __esm({
     init_rule_candidate_store();
     init_hook_failure_signal();
     init_memory_embed_sweep();
-    MEMORY_SCHEMA_VERSION = 2;
+    MEMORY_SCHEMA_VERSION = 3;
     TOOL_COST_EVENTS_RETENTION_DAYS = 90;
     PENDING_SYNC_MAX_ITEMS = 500;
     PENDING_SYNC_MAX_AGE_DAYS = 30;
+    UNSENT_PREFIX = "cloud_unsent:";
     MAX_DRAFT_TEXT_LEN = 16384;
     FUNNEL_EVENT_OUTBOX_CAP = 2e4;
     _temporalColCache = /* @__PURE__ */ new WeakMap();
@@ -4375,214 +4404,11 @@ var init_memory_db = __esm({
   }
 });
 
-// src/hooks/session-end.ts
+// src/cloud-sync.ts
+init_config();
 init_memory_db();
 init_rule_delivery();
-
-// src/session-archiver.ts
-import { existsSync as existsSync9, readFileSync as readFileSync6, writeFileSync as writeFileSync3, mkdirSync as mkdirSync7, renameSync } from "fs";
-import { resolve as resolve5, dirname as dirname8 } from "path";
-
-// src/session-state-generator.ts
-init_memory_db();
-function generateCurrentMd(db, sessionId) {
-  const session = db.prepare("SELECT * FROM sessions WHERE session_id = ?").get(sessionId);
-  if (!session) return "# Session State\n\nNo active session found.\n";
-  const observations = db.prepare(
-    "SELECT * FROM observations WHERE session_id = ? ORDER BY created_at_epoch ASC LIMIT 10000"
-  ).all(sessionId);
-  const summary = getLatestSummaryRow(db, sessionId);
-  const prompts = db.prepare(
-    "SELECT prompt_text FROM user_prompts WHERE session_id = ? ORDER BY prompt_number ASC LIMIT 1"
-  ).all(sessionId);
-  const date = (/* @__PURE__ */ new Date()).toISOString().split("T")[0];
-  const firstPrompt = prompts[0]?.prompt_text ?? "Unknown task";
-  const taskSummary = firstPrompt.slice(0, 100).replace(/\n/g, " ");
-  const lines = [];
-  lines.push(`# Session State - ${formatDate(date)}`);
-  lines.push("");
-  lines.push(`**Last Updated**: ${(/* @__PURE__ */ new Date()).toISOString().replace("T", " ").slice(0, 19)} (auto-generated from massu-memory)`);
-  lines.push(`**Status**: ${session.status === "active" ? "IN PROGRESS" : session.status.toUpperCase()} - ${taskSummary}`);
-  lines.push(`**Task**: ${taskSummary}`);
-  lines.push(`**Session ID**: ${sessionId}`);
-  lines.push(`**Branch**: ${session.git_branch ?? "unknown"}`);
-  lines.push("");
-  lines.push("---");
-  lines.push("");
-  const completedObs = observations.filter(
-    (o) => ["feature", "bugfix", "refactor", "file_change"].includes(o.type)
-  );
-  if (completedObs.length > 0 || summary) {
-    lines.push("## COMPLETED WORK");
-    lines.push("");
-    if (summary?.completed) {
-      lines.push(summary.completed);
-      lines.push("");
-    }
-    const filesCreated = observations.filter((o) => o.type === "file_change" && o.title.startsWith("Created")).map((o) => {
-      const files = safeParseJson(o.files_involved, []);
-      return files[0] ?? o.title.replace("Created/wrote: ", "");
-    });
-    if (filesCreated.length > 0) {
-      lines.push("### Files Created");
-      lines.push("");
-      lines.push("| File | Purpose |");
-      lines.push("|------|---------|");
-      for (const f of filesCreated) {
-        lines.push(`| \`${f}\` | |`);
-      }
-      lines.push("");
-    }
-    const filesModified = observations.filter((o) => o.type === "file_change" && o.title.startsWith("Edited")).map((o) => {
-      const files = safeParseJson(o.files_involved, []);
-      return files[0] ?? o.title.replace("Edited: ", "");
-    });
-    if (filesModified.length > 0) {
-      lines.push("### Files Modified");
-      lines.push("");
-      lines.push("| File | Change |");
-      lines.push("|------|--------|");
-      for (const f of [...new Set(filesModified)]) {
-        lines.push(`| \`${f}\` | |`);
-      }
-      lines.push("");
-    }
-  }
-  const decisions = observations.filter((o) => o.type === "decision");
-  if (decisions.length > 0) {
-    lines.push("### Key Decisions");
-    lines.push("");
-    for (const d of decisions) {
-      lines.push(`- ${d.title}`);
-    }
-    lines.push("");
-  }
-  const failures = observations.filter((o) => o.type === "failed_attempt");
-  if (failures.length > 0) {
-    lines.push("## FAILED ATTEMPTS (DO NOT RETRY)");
-    lines.push("");
-    for (const f of failures) {
-      lines.push(`- ${f.title}`);
-      if (f.detail) lines.push(`  ${f.detail.slice(0, 200)}`);
-    }
-    lines.push("");
-  }
-  const vrChecks = observations.filter((o) => o.type === "vr_check");
-  if (vrChecks.length > 0) {
-    lines.push("## VERIFICATION EVIDENCE");
-    lines.push("");
-    for (const v of vrChecks) {
-      lines.push(`- ${v.title}`);
-    }
-    lines.push("");
-  }
-  if (summary?.next_steps) {
-    lines.push("## PENDING");
-    lines.push("");
-    lines.push(summary.next_steps);
-    lines.push("");
-  }
-  if (session.plan_file) {
-    lines.push("## PLAN DOCUMENT");
-    lines.push("");
-    lines.push(`\`${session.plan_file}\``);
-    if (summary?.plan_progress) {
-      const progress = safeParseJson(summary.plan_progress, {});
-      const total = Object.keys(progress).length;
-      const complete = Object.values(progress).filter((v) => v === "complete").length;
-      if (total > 0) {
-        lines.push(`- Progress: ${complete}/${total} items complete`);
-      }
-    }
-    lines.push("");
-  }
-  return lines.join("\n");
-}
-function formatDate(dateStr) {
-  const months = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December"
-  ];
-  const [year, month, day] = dateStr.split("-").map(Number);
-  return `${months[month - 1]} ${day}, ${year}`;
-}
-function safeParseJson(json, fallback) {
-  try {
-    return JSON.parse(json);
-  } catch (_e) {
-    return fallback;
-  }
-}
-
-// src/session-archiver.ts
-init_config();
-function archiveAndRegenerate(db, sessionId) {
-  const resolved = getResolvedPaths();
-  const currentMdPath = resolved.sessionStatePath;
-  const archiveDir = resolved.sessionArchivePath;
-  let archived = false;
-  let archivePath;
-  if (existsSync9(currentMdPath)) {
-    const existingContent = readFileSync6(currentMdPath, "utf-8");
-    if (existingContent.trim().length > 10) {
-      const { date, slug } = extractArchiveInfo(existingContent);
-      archivePath = resolve5(archiveDir, `${date}-${slug}.md`);
-      if (!existsSync9(archiveDir)) {
-        mkdirSync7(archiveDir, { recursive: true });
-      }
-      try {
-        renameSync(currentMdPath, archivePath);
-        archived = true;
-      } catch (_e) {
-        writeFileSync3(archivePath, existingContent);
-        archived = true;
-      }
-    }
-  }
-  const newContent = generateCurrentMd(db, sessionId);
-  const dir = dirname8(currentMdPath);
-  if (!existsSync9(dir)) {
-    mkdirSync7(dir, { recursive: true });
-  }
-  writeFileSync3(currentMdPath, newContent, "utf-8");
-  return { archived, archivePath, newContent };
-}
-function extractArchiveInfo(content) {
-  const dateMatch = content.match(/# Session State - (\w+ \d+, \d+)/);
-  let date = (/* @__PURE__ */ new Date()).toISOString().split("T")[0];
-  if (dateMatch) {
-    const parsed = new Date(dateMatch[1]);
-    if (!isNaN(parsed.getTime())) {
-      date = parsed.toISOString().split("T")[0];
-    }
-  }
-  const isoMatch = content.match(/(\d{4}-\d{2}-\d{2})/);
-  if (isoMatch) {
-    date = isoMatch[1];
-  }
-  let slug = "session";
-  const taskMatch = content.match(/\*\*Task\*\*:\s*(.+)/);
-  if (taskMatch) {
-    slug = taskMatch[1].toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 50);
-  }
-  if (slug === "session") {
-    const statusMatch = content.match(/\*\*Status\*\*:\s*\w+\s*-\s*(.+)/);
-    if (statusMatch) {
-      slug = statusMatch[1].toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 50);
-    }
-  }
-  return { date, slug };
-}
+import { createHash } from "crypto";
 
 // src/transcript-parser.ts
 import { createReadStream } from "fs";
@@ -4662,11 +4488,6 @@ function estimateTokens(text) {
   return Math.ceil(text.length / 4);
 }
 
-// src/cloud-sync.ts
-init_config();
-init_memory_db();
-init_rule_delivery();
-
 // src/observation-extractor.ts
 init_memory_db();
 init_config();
@@ -4712,6 +4533,11 @@ function readCloudSyncRefusal(db) {
     return null;
   }
 }
+var keyId = (apiKey) => createHash("sha256").update(apiKey).digest("hex").slice(0, 12);
+function activeRefusal(db, apiKey) {
+  const r2 = readCloudSyncRefusal(db);
+  return r2 && r2.key === keyId(apiKey) && Date.now() - Date.parse(r2.at) < CLOUD_SYNC_RECHECK_MS ? r2 : null;
+}
 var MAX_RETRIES = 3;
 var RETRY_DELAYS = [1e3, 2e3, 4e3];
 var DEFAULT_CLOUD_REQUEST_TIMEOUT_MS = 15e3;
@@ -4731,8 +4557,8 @@ async function syncToCloud(db, payload, opts = {}) {
   if (!endpoint) {
     return { success: false, synced: { sessions: 0, observations: 0, analytics: 0, audit: 0 }, error: "No sync endpoint configured" };
   }
-  const refusal = readCloudSyncRefusal(db);
-  if (refusal && Date.now() - Date.parse(refusal.at) < CLOUD_SYNC_RECHECK_MS) {
+  const refusal = activeRefusal(db, cloud.apiKey);
+  if (refusal) {
     return {
       success: false,
       paused: true,
@@ -4742,7 +4568,7 @@ async function syncToCloud(db, payload, opts = {}) {
   }
   const filteredPayload = {};
   if (cloud.sync?.memory !== false) {
-    filteredPayload.sessions = payload.sessions;
+    filteredPayload.sessions = payload.sessions?.map((s) => s.summary && classifyVisibility(s.summary, s.summary) === "private" ? { ...s, summary: void 0 } : s);
     if (payload.observations) {
       let droppedPrivate = 0;
       filteredPayload.observations = payload.observations.filter((obs) => {
@@ -4828,7 +4654,8 @@ async function syncToCloud(db, payload, opts = {}) {
           "Content-Type": "application/json",
           "Authorization": `Bearer ${cloud.apiKey}`
         },
-        body: JSON.stringify(filteredPayload),
+        // Cutting a text can split an emoji, and Postgres refuses the half that is left.
+        body: JSON.stringify(filteredPayload, (_k, v) => typeof v === "string" ? wellFormed(v) : v),
         // P-H003: bounded request — AbortSignal.timeout fires AbortError when
         // the request stalls (DNS failure, TCP unreachable, slow server). Cleans
         // up before hook timeout kills the whole process.
@@ -4848,7 +4675,7 @@ async function syncToCloud(db, payload, opts = {}) {
         }
         break;
       }
-      if (refusal) {
+      if (readCloudSyncRefusal(db)) {
         try {
           setMemoryMeta(db, CLOUD_SYNC_REFUSAL_KEY, "");
         } catch {
@@ -4885,7 +4712,8 @@ async function syncToCloud(db, payload, opts = {}) {
         setMemoryMeta(db, CLOUD_SYNC_REFUSAL_KEY, JSON.stringify({
           status: permanentStatus,
           reason: permanentReason,
-          at: (/* @__PURE__ */ new Date()).toISOString()
+          at: (/* @__PURE__ */ new Date()).toISOString(),
+          key: keyId(cloud.apiKey)
         }));
         discardAllPendingSync(db, `the cloud refused this account (HTTP ${permanentStatus}: ${permanentReason})`);
       } catch (err) {
@@ -4896,6 +4724,8 @@ async function syncToCloud(db, payload, opts = {}) {
     return {
       success: false,
       permanent: true,
+      status: permanentStatus,
+      accountRefused: permanentStatus === 401 || permanentStatus === 403,
       synced: { sessions: 0, observations: 0, analytics: 0, audit: 0 },
       error: lastError
     };
@@ -4920,8 +4750,7 @@ async function drainSyncQueue(db, deadlineAt) {
   const out = { attempted: 0, deferred: 0 };
   const config = getConfig();
   if (!config.cloud?.enabled || !config.cloud?.apiKey) return out;
-  const refusal = readCloudSyncRefusal(db);
-  if (refusal && Date.now() - Date.parse(refusal.at) < CLOUD_SYNC_RECHECK_MS) return out;
+  if (activeRefusal(db, config.cloud.apiKey)) return out;
   const pending = dequeuePendingSync(db, 10);
   for (let i = 0; i < pending.length; i++) {
     const item = pending[i];
@@ -4940,7 +4769,7 @@ async function drainSyncQueue(db, deadlineAt) {
         break;
       } else if (result.permanent) {
         discardPendingSync(db, [{ id: item.id, retry_count: item.retry_count, last_error: result.error ?? null, payload: item.payload }], result.error ?? "permanent refusal");
-        if (readCloudSyncRefusal(db)) break;
+        if (result.accountRefused) break;
       } else {
         incrementRetryCount(db, item.id, result.error ?? "Unknown error");
       }
@@ -4950,6 +4779,7 @@ async function drainSyncQueue(db, deadlineAt) {
   }
   return out;
 }
+var wellFormed = (s) => s.toWellFormed();
 function sleep(ms) {
   return new Promise((resolve9) => setTimeout(resolve9, ms));
 }
@@ -4968,1662 +4798,60 @@ async function readErrorReason(response) {
   }
 }
 
-// src/team-rule-sync.ts
-import { existsSync as existsSync12, writeFileSync as writeFileSync6, unlinkSync as unlinkSync3, mkdirSync as mkdirSync9 } from "fs";
-import { homedir as homedir6 } from "os";
-import { join as join6, dirname as dirname10 } from "path";
-
-// src/security/promotion-apply-mac.ts
-import { createHmac as createHmac2, timingSafeEqual as timingSafeEqual2 } from "crypto";
-import { homedir as homedir5 } from "os";
-
-// src/memory-authorship.ts
-import { createHmac, randomBytes, timingSafeEqual } from "crypto";
-import { readFileSync as readFileSync7, writeFileSync as writeFileSync4, existsSync as existsSync10, mkdirSync as mkdirSync8, chmodSync as chmodSync3, statSync as statSync2 } from "fs";
-import { homedir as homedir4 } from "os";
-import { resolve as resolve6 } from "path";
-function renderKeyPath(home = homedir4()) {
-  return resolve6(home, ".massu", "render-key");
-}
-function readRenderKey(home = homedir4()) {
-  const p = renderKeyPath(home);
-  try {
-    if (!existsSync10(p)) return void 0;
-    const raw = readFileSync7(p);
-    if (raw.length !== 32) return void 0;
-    return raw;
-  } catch {
-    return void 0;
-  }
-}
-function ensureRenderKey(home = homedir4()) {
-  const existing = readRenderKey(home);
-  if (existing) return existing;
-  const p = renderKeyPath(home);
-  try {
-    const dir = resolve6(home, ".massu");
-    mkdirSync8(dir, { recursive: true, mode: 448 });
-    try {
-      chmodSync3(dir, 448);
-    } catch {
-    }
-    const key = randomBytes(32);
-    writeFileSync4(p, key, { mode: 384 });
-    try {
-      chmodSync3(p, 384);
-    } catch {
-    }
-    return key;
-  } catch {
-    return void 0;
-  }
-}
-
-// src/security/promotion-apply-mac.ts
-var DOMAIN = "massu.promotion-apply.v1";
-function canonical(f) {
-  return [DOMAIN, f.origin, f.org_id, f.prompt_hash, f.destination, f.draft_text].join("\n");
-}
-function deriveApplyKey(renderKey) {
-  return createHmac2("sha256", renderKey).update(DOMAIN, "utf8").digest();
-}
-function computePromotionApplyMac(fields, home = homedir5()) {
-  try {
-    const key = ensureRenderKey(home);
-    if (!key) return null;
-    return createHmac2("sha256", deriveApplyKey(key)).update(canonical(fields), "utf8").digest("hex");
-  } catch {
-    return null;
-  }
-}
-
-// src/team-rule-sync.ts
+// src/cloud-session.ts
 init_config();
-
-// src/license.ts
-init_config();
-init_memory_db();
-import { createHash } from "crypto";
-
-// src/security/ed25519-envelope-verifier.ts
-import { createPublicKey, verify as cryptoVerify } from "crypto";
-var SPKI_ED25519_PREFIX = Buffer.from([
-  48,
-  42,
-  48,
-  5,
-  6,
-  3,
-  43,
-  101,
-  112,
-  3,
-  33,
-  0
-]);
-function verifyEd25519SignedEnvelope(key, payload) {
-  if (!key.knownFingerprints.has(key.fingerprintHex)) {
-    return {
-      kind: "error",
-      reason: `Bundled ${key.keyLabel} pubkey fingerprint ${key.fingerprintHex} is not in the trusted allowlist. Possible build-time tamper.`
-    };
-  }
-  const sig = payload._signature;
-  const alg = payload._signature_alg;
-  const payloadKeys = payload._signature_payload_keys;
-  const sigPubkey = payload._signature_pubkey_fingerprint;
-  if (typeof sig !== "string" || sig.length === 0) {
-    return { kind: "missing_signature" };
-  }
-  if (alg !== "ed25519") {
-    return { kind: "error", reason: `Unsupported signature algorithm: ${alg}` };
-  }
-  if (!Array.isArray(payloadKeys) || payloadKeys.length === 0) {
-    return { kind: "error", reason: "Missing _signature_payload_keys" };
-  }
-  if (typeof sigPubkey === "string" && sigPubkey !== key.fingerprintHex) {
-    return { kind: "unknown_pubkey", got: sigPubkey };
-  }
-  const canonicalObj = {};
-  for (const k of payloadKeys) {
-    if (typeof k !== "string") continue;
-    canonicalObj[k] = payload[k];
-  }
-  const canonical2 = JSON.stringify(canonicalObj, [...payloadKeys].sort());
-  try {
-    const der = Buffer.concat([SPKI_ED25519_PREFIX, Buffer.from(key.pubkeyBytes)]);
-    const pubkey = createPublicKey({ key: der, format: "der", type: "spki" });
-    const ok = cryptoVerify(
-      null,
-      Buffer.from(canonical2, "utf-8"),
-      pubkey,
-      Buffer.from(sig, "base64")
-    );
-    return ok ? { kind: "valid" } : { kind: "bad_signature" };
-  } catch (err) {
-    return {
-      kind: "error",
-      reason: `Signature verification threw: ${err instanceof Error ? err.message : String(err)}`
-    };
-  }
-}
-
-// src/security/license-pubkey.generated.ts
-var LICENSE_PUBKEY_ED25519 = new Uint8Array([254, 188, 221, 150, 111, 252, 154, 100, 253, 247, 113, 192, 144, 224, 127, 160, 202, 111, 75, 40, 35, 169, 108, 89, 252, 250, 255, 233, 250, 120, 47, 160]);
-var LICENSE_PUBKEY_FINGERPRINT_HEX = "18c0456789a70eeee28012719f04725f43f59e693f735227ff73f0475f2290e3";
-var KNOWN_LICENSE_PUBKEY_FINGERPRINTS = /* @__PURE__ */ new Set([
-  "18a63d64fdec9e5a368fc45feaa49bed6ced815967e582bc7b8af534f22a9475",
-  "18c0456789a70eeee28012719f04725f43f59e693f735227ff73f0475f2290e3"
-]);
-
-// src/security/license-response-verifier.ts
-function verifyLicenseResponse(payload) {
-  return verifyEd25519SignedEnvelope(
-    {
-      pubkeyBytes: LICENSE_PUBKEY_ED25519,
-      fingerprintHex: LICENSE_PUBKEY_FINGERPRINT_HEX,
-      knownFingerprints: KNOWN_LICENSE_PUBKEY_FINGERPRINTS,
-      keyLabel: "license"
-    },
-    payload
-  );
-}
-function isLicenseSignatureRequired() {
-  return process.env.MASSU_REQUIRE_SIGNED_LICENSE !== "false";
-}
-
-// src/license.ts
-var _warnedLicenseSig = false;
-function warnLicenseSigOnce(reason) {
-  if (_warnedLicenseSig) return;
-  _warnedLicenseSig = true;
-  process.stderr.write(
-    `[massu] WARNING: license-validate response is unsigned or signature invalid (${reason}). Acceptance permitted under transition mode. Operator: provision Supabase Edge Function LICENSE_RESPONSE_SIGNING_PRIVATE_KEY_B64 then set MASSU_REQUIRE_SIGNED_LICENSE=true to enforce strict mode.
-`
-  );
-}
-var TIER_LEVELS = {
-  free: 0,
-  pro: 1,
-  team: 2,
-  enterprise: 3
-};
-function tierLevel(tier) {
-  return TIER_LEVELS[tier] ?? 0;
-}
-var PLAN_TO_TIER_MAP = {
-  free: "free",
-  cloud_pro: "pro",
-  cloud_team: "team",
-  cloud_enterprise: "enterprise"
-};
-var IN_MEMORY_CACHE_TTL_MS = 15 * 60 * 1e3;
-var GRACE_PERIOD_MS = 7 * 24 * 60 * 60 * 1e3;
-function readTrustedCache(cached) {
-  if (!cached.signed_payload_json) {
-    if (isLicenseSignatureRequired()) return null;
-    warnLicenseSigOnce("cache_unsigned_transition");
-    return {
-      tier: cached.tier,
-      validUntil: cached.valid_until,
-      features: JSON.parse(cached.features || "[]")
-    };
-  }
-  let parsed;
-  try {
-    parsed = JSON.parse(cached.signed_payload_json);
-  } catch {
-    return null;
-  }
-  const result = verifyLicenseResponse(parsed);
-  if (result.kind !== "valid") return null;
-  const verifiedPlan = typeof parsed.plan === "string" ? parsed.plan : null;
-  const verifiedTierField = typeof parsed.tier === "string" ? parsed.tier : null;
-  const tier = verifiedPlan ? PLAN_TO_TIER_MAP[verifiedPlan] ?? "free" : verifiedTierField ?? "free";
-  const validUntil = typeof parsed.validUntil === "string" ? parsed.validUntil : "";
-  const features = Array.isArray(parsed.features) ? parsed.features : [];
-  const orgId = typeof parsed.orgId === "string" && parsed.orgId.length > 0 ? parsed.orgId : void 0;
-  return { tier, validUntil, features, orgId };
-}
-function getCachedTierReadOnly(memDb) {
-  const config = getConfig();
-  const apiKey = config.cloud?.apiKey;
-  if (!apiKey) return "free";
-  const ownsDb = !memDb;
-  const db = memDb ?? getMemoryDb();
-  try {
-    const keyHash = createHash("sha256").update(apiKey).digest("hex");
-    const cached = db.prepare(
-      "SELECT tier, valid_until, last_validated, features, signed_payload_json FROM license_cache WHERE api_key_hash = ?"
-    ).get(keyHash);
-    if (!cached) return "free";
-    const trusted = readTrustedCache(cached);
-    if (!trusted) return "free";
-    const lastValidated = new Date(cached.last_validated);
-    const sevenDaysAgo = new Date(Date.now() - GRACE_PERIOD_MS);
-    if (!(lastValidated > sevenDaysAgo)) return "free";
-    return trusted.tier;
-  } catch {
-    return "free";
-  } finally {
-    if (ownsDb) {
-      try {
-        db.close();
-      } catch {
-      }
-    }
-  }
-}
-function getCachedOrgId(memDb) {
-  const config = getConfig();
-  const apiKey = config.cloud?.apiKey;
-  if (!apiKey) return null;
-  const ownsDb = !memDb;
-  const db = memDb ?? getMemoryDb();
-  try {
-    const keyHash = createHash("sha256").update(apiKey).digest("hex");
-    const cached = db.prepare(
-      "SELECT tier, valid_until, last_validated, features, signed_payload_json FROM license_cache WHERE api_key_hash = ?"
-    ).get(keyHash);
-    if (!cached) return null;
-    const trusted = readTrustedCache(cached);
-    if (!trusted) return null;
-    const lastValidated = new Date(cached.last_validated);
-    const sevenDaysAgo = new Date(Date.now() - GRACE_PERIOD_MS);
-    if (!(lastValidated > sevenDaysAgo)) return null;
-    return trusted.orgId ?? null;
-  } catch {
-    return null;
-  } finally {
-    if (ownsDb) {
-      try {
-        db.close();
-      } catch {
-      }
-    }
-  }
-}
-
-// src/auto-learning-entitlement.ts
-var AUTO_LEARNING_MIN_TIER = "pro";
-function entitledForAutoLearning(tier) {
-  return tierLevel(tier) >= tierLevel(AUTO_LEARNING_MIN_TIER);
-}
-var TEAM_SHARED_PROMOTION_MIN_TIER = "team";
-function entitledForTeamSharedPromotion(tier) {
-  return tierLevel(tier) >= tierLevel(TEAM_SHARED_PROMOTION_MIN_TIER);
-}
-var CROSS_REPO_SURFACING_MIN_TIER = "free";
-function entitledForCrossRepoSurfacing(tier) {
-  return tierLevel(tier) >= tierLevel(CROSS_REPO_SURFACING_MIN_TIER);
-}
-
-// src/security/promotion-pubkey.generated.ts
-var PROMOTION_PUBKEY_ED25519 = new Uint8Array([107, 161, 33, 17, 189, 44, 193, 128, 252, 155, 188, 236, 100, 163, 23, 146, 219, 155, 216, 139, 134, 72, 211, 182, 151, 122, 209, 151, 135, 65, 167, 26]);
-var PROMOTION_PUBKEY_FINGERPRINT_HEX = "b14e2a73e23c02891e976ec161d339da6c930266c0202828d3187a3bd6e5d83f";
-var KNOWN_PROMOTION_PUBKEY_FINGERPRINTS = /* @__PURE__ */ new Set([
-  "b14e2a73e23c02891e976ec161d339da6c930266c0202828d3187a3bd6e5d83f"
-]);
-
-// src/security/promotion-envelope-verifier.ts
-function verifyPromotionEnvelope(payload) {
-  return verifyEd25519SignedEnvelope(
-    {
-      pubkeyBytes: PROMOTION_PUBKEY_ED25519,
-      fingerprintHex: PROMOTION_PUBKEY_FINGERPRINT_HEX,
-      knownFingerprints: KNOWN_PROMOTION_PUBKEY_FINGERPRINTS,
-      keyLabel: "promotion"
-    },
-    payload
-  );
-}
-
-// src/lib/safe-write.ts
-import {
-  writeFileSync as writeFileSync5,
-  renameSync as renameSync2,
-  openSync as openSync2,
-  fsyncSync as fsyncSync2,
-  closeSync as closeSync2,
-  existsSync as existsSync11,
-  realpathSync,
-  unlinkSync as unlinkSync2,
-  accessSync as accessSync2,
-  statSync as statSync3,
-  chmodSync as chmodSync4,
-  constants
-} from "fs";
-import { dirname as dirname9, resolve as resolve7, relative, isAbsolute, basename as basename3, sep } from "path";
-var PathEscapeError = class extends Error {
-  constructor(message) {
-    super(message);
-    this.name = "PathEscapeError";
-  }
-};
-var RESERVED_DEVICE_NAMES = /* @__PURE__ */ new Set([
-  "con",
-  "prn",
-  "aux",
-  "nul",
-  "com1",
-  "com2",
-  "com3",
-  "com4",
-  "com5",
-  "com6",
-  "com7",
-  "com8",
-  "com9",
-  "lpt1",
-  "lpt2",
-  "lpt3",
-  "lpt4",
-  "lpt5",
-  "lpt6",
-  "lpt7",
-  "lpt8",
-  "lpt9"
-]);
-function assertContainedIn(rootDir, candidate, opts = {}) {
-  if (candidate.includes("\0")) {
-    throw new PathEscapeError("path contains a NUL byte");
-  }
-  const root = resolve7(rootDir);
-  const abs = resolve7(root, candidate);
-  if (!opts.allowNested) {
-    const rel = relative(root, abs);
-    if (rel.includes(sep)) {
-      throw new PathEscapeError(`path must be a plain basename inside ${root}: ${candidate}`);
-    }
-  }
-  const base = basename3(abs);
-  const stem = base.replace(/\.[^.]*$/, "").toLowerCase();
-  if (RESERVED_DEVICE_NAMES.has(stem)) {
-    throw new PathEscapeError(`reserved device name: ${base}`);
-  }
-  if (!isContainedIn(root, abs)) {
-    throw new PathEscapeError(`path escapes ${root}: ${candidate}`);
-  }
-  return abs;
-}
-function isSameRealPath(a, b) {
-  try {
-    return realpathSync(a) === realpathSync(b);
-  } catch {
-    return false;
-  }
-}
-function isContainedIn(rootDir, candidate, opts = {}) {
-  if (candidate.includes("\0")) return false;
-  const root = resolve7(rootDir);
-  const abs = resolve7(root, candidate);
-  const rel = relative(root, abs);
-  if (rel === "" && !opts.allowRoot) return false;
-  if (rel.startsWith("..") || isAbsolute(rel)) return false;
-  let probe = abs;
-  while (!existsSync11(probe) && probe.length > 1) {
-    const parent = dirname9(probe);
-    if (parent === probe) break;
-    probe = parent;
-  }
-  let realRoot;
-  let realProbe;
-  try {
-    realRoot = realpathSync(root);
-    realProbe = realpathSync(probe);
-  } catch {
-    return true;
-  }
-  const realRel = relative(realRoot, realProbe);
-  if (realRel === "") return true;
-  return !realRel.startsWith("..") && !isAbsolute(realRel);
-}
-function atomicWriteFileSync(destPath, contents) {
-  const dir = dirname9(destPath);
-  const tmp = resolve7(dir, `.${basename3(destPath)}.massu-tmp-${process.pid}`);
-  let destMode;
-  if (existsSync11(destPath)) {
-    accessSync2(destPath, constants.W_OK);
-    destMode = statSync3(destPath).mode & 511;
-  }
-  let fd;
-  try {
-    writeFileSync5(tmp, contents, "utf-8");
-    if (destMode !== void 0) chmodSync4(tmp, destMode);
-    fd = openSync2(tmp, "r+");
-    fsyncSync2(fd);
-    closeSync2(fd);
-    fd = void 0;
-    renameSync2(tmp, destPath);
-  } catch (err) {
-    if (fd !== void 0) {
-      try {
-        closeSync2(fd);
-      } catch {
-      }
-    }
-    try {
-      if (existsSync11(tmp)) unlinkSync2(tmp);
-    } catch {
-    }
-    throw err;
-  }
-}
-var SLUG_ALLOWED = /^[a-z0-9_]+$/;
-function deriveSlug(input) {
-  const cleaned = input.toLowerCase().replace(/[^a-z0-9\s]+/g, " ").replace(/\s+/g, "_").replace(/^_+|_+$/g, "");
-  return cleaned.slice(0, 60) || "rule_candidate";
-}
-
-// src/rule-candidate-applier.ts
-init_corrections_md();
-
-// src/memory-index-region.ts
-init_fileLock();
-
-// src/rule-candidate-applier.ts
-init_config();
-init_memory_path();
-
-// src/audit-trail.ts
-init_config();
-
-// src/rule-candidate-applier.ts
-init_memory_db();
-
-// src/memory-origin.ts
-var LOCAL_ORIGIN = "local";
-function isLocalOrigin(o) {
-  return o === LOCAL_ORIGIN;
-}
-
-// src/rule-candidate-funnel.ts
-init_memory_db();
-
-// src/rule-candidate-applier.ts
-init_rule_candidate_store();
-
-// src/rule-candidate-hardened.ts
-var TEAM_HARDENED_SHAREABLE_DESTINATIONS = [
-  "pattern-scanner",
-  "custom-destination"
-];
-function isHardenedShareableDestination(destination) {
-  return TEAM_HARDENED_SHAREABLE_DESTINATIONS.includes(destination);
-}
-
-// src/rule-candidate-applier.ts
-var TEAM_SHAREABLE_DESTINATIONS = [
-  "corrections-md",
-  "claude-md-cr"
-];
-function isTeamShareableDestination(destination) {
-  return TEAM_SHAREABLE_DESTINATIONS.includes(destination);
-}
-
-// src/team-knowledge.ts
-init_config();
-function shareObservation(db, developerId, project, observationType, summary, opts) {
-  const result = db.prepare(`
-    INSERT INTO shared_observations
-    (original_id, developer_id, project, observation_type, summary, file_path, module, severity, is_shared, shared_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, TRUE, datetime('now'))
-  `).run(
-    opts?.originalId ?? null,
-    developerId,
-    project,
-    observationType,
-    summary,
-    opts?.filePath ?? null,
-    opts?.module ?? null,
-    opts?.severity ?? 3
-  );
-  return Number(result.lastInsertRowid);
-}
-
-// src/team-rule-sync.ts
-init_memory_db();
-var CURSOR_KEY = "team_promotions_cursor";
-var DEFAULT_TIMEOUT_MS = 2e3;
-var PROMPT_HASH_RE = /^[0-9a-f]{16}$/;
-var ZERO = {
-  pulled: 0,
-  materialized: 0,
-  skipped: 0,
-  dropped_unverified: 0,
-  dropped_nonshareable: 0,
-  revoked_handled: 0
-};
-async function pullTeamPromotions(db, opts = {}) {
-  const config = getConfig();
-  const cloud = config.cloud;
-  const projectRoot = opts.projectRoot ?? getProjectRoot();
-  const tier = opts.tier ?? getCachedTierReadOnly(db);
-  if (!entitledForTeamSharedPromotion(tier)) return { ...ZERO };
-  const endpoint = opts.endpoint ?? cloud?.endpoint;
-  const apiKey = opts.apiKey ?? cloud?.apiKey;
-  if (!endpoint || !apiKey) return { ...ZERO };
-  const ownOrgId = opts.orgId !== void 0 ? opts.orgId : getCachedOrgId(db);
-  const since = parseCursor(getMemoryMeta(db, CURSOR_KEY));
-  const fetchImpl = opts.fetchImpl ?? fetch;
-  const timeoutMs = opts.timeoutMs ?? cloud?.requestTimeoutMs ?? DEFAULT_TIMEOUT_MS;
-  let envelope;
-  try {
-    const res = await fetchImpl(`${endpoint}/promoted-rules?since=${since}`, {
-      method: "GET",
-      headers: { Authorization: `Bearer ${apiKey}` },
-      signal: AbortSignal.timeout(timeoutMs)
-    });
-    if (!res.ok) return failSync(db, `http_${res.status}`);
-    envelope = await res.json();
-  } catch (err) {
-    const reason = err instanceof Error && err.name === "TimeoutError" ? "timeout" : "network";
-    return failSync(db, reason);
-  }
-  const verdict = verifyPromotionEnvelope(envelope);
-  if (verdict.kind !== "valid") {
-    const result2 = { ...ZERO, dropped_unverified: countUntrusted(envelope) };
-    emitDropTelemetry(db, "team_promotion_envelope_dropped", { reason: verdict.kind });
-    return result2;
-  }
-  const signedKeys = Array.isArray(envelope._signature_payload_keys) ? envelope._signature_payload_keys : [];
-  if (!signedKeys.includes("orgId") || !signedKeys.includes("promotions_json")) {
-    const result2 = { ...ZERO, dropped_unverified: countUntrusted(envelope) };
-    emitDropTelemetry(db, "team_promotion_unsigned_field", {
-      orgId_signed: signedKeys.includes("orgId"),
-      promotions_json_signed: signedKeys.includes("promotions_json")
-    });
-    return result2;
-  }
-  const signedOrgId = typeof envelope.orgId === "string" ? envelope.orgId : null;
-  if (!signedOrgId || !ownOrgId || signedOrgId !== ownOrgId) {
-    const result2 = { ...ZERO, dropped_unverified: countUntrusted(envelope) };
-    emitDropTelemetry(db, "team_promotion_org_mismatch", {
-      signed_org_present: !!signedOrgId,
-      own_org_present: !!ownOrgId
-    });
-    return result2;
-  }
-  const promotions = parsePromotions(envelope.promotions_json);
-  const result = { ...ZERO };
-  let maxSeq = since;
-  for (const p of promotions) {
-    if (!isValidWirePromotion(p)) continue;
-    result.pulled += 1;
-    if (typeof p.seq === "number" && p.seq > maxSeq) maxSeq = p.seq;
-    const hardenedMaterialize = isHardenedShareableDestination(p.destination) && p.hardened === true;
-    if (!isTeamShareableDestination(p.destination) && !hardenedMaterialize) {
-      result.dropped_nonshareable += 1;
-      continue;
-    }
-    const candidatePath = sidecarPath(projectRoot, p.prompt_hash);
-    if (p.revoked_at) {
-      handleRevocation(db, projectRoot, candidatePath, p.prompt_hash);
-      result.revoked_handled += 1;
-      continue;
-    }
-    if (existsSync12(candidatePath) || alreadyApplied(db, p.prompt_hash)) {
-      result.skipped += 1;
-      continue;
-    }
-    materializeCandidate(db, projectRoot, candidatePath, p, signedOrgId, opts.home ?? homedir6());
-    result.materialized += 1;
-  }
-  const serverCursor = typeof envelope.cursor === "number" ? envelope.cursor : 0;
-  const nextCursor = Math.max(since, maxSeq, serverCursor);
-  if (nextCursor > since) setMemoryMeta(db, CURSOR_KEY, String(nextCursor));
-  return result;
-}
-function parseCursor(raw) {
-  if (raw === null) return 0;
-  const n = Number(raw);
-  return Number.isInteger(n) && n >= 0 ? n : 0;
-}
-function parsePromotions(json) {
-  if (typeof json !== "string") return [];
-  try {
-    const v = JSON.parse(json);
-    return Array.isArray(v) ? v : [];
-  } catch {
-    return [];
-  }
-}
-function countUntrusted(envelope) {
-  const arr = parsePromotions(envelope.promotions_json);
-  return arr.length > 0 ? arr.length : 1;
-}
-function isValidWirePromotion(p) {
-  if (!p || typeof p !== "object") return false;
-  const r2 = p;
-  return typeof r2.prompt_hash === "string" && PROMPT_HASH_RE.test(r2.prompt_hash) && typeof r2.destination === "string" && typeof r2.draft_text === "string" && typeof r2.promoted_by === "string" && typeof r2.promoted_at === "string";
-}
-function sidecarPath(projectRoot, promptHash) {
-  return join6(projectRoot, ".massu", "rule-candidates", `${promptHash}.json`);
-}
-function alreadyApplied(db, promptHash) {
-  try {
-    const row = db.prepare(
-      `SELECT 1 FROM audit_log WHERE event_type = 'rule_promoted'
-           AND json_extract(metadata, '$.prompt_hash') = ? LIMIT 1`
-    ).get(promptHash);
-    return !!row;
-  } catch {
-    return false;
-  }
-}
-function handleRevocation(db, projectRoot, candidatePath, promptHash) {
-  if (existsSync12(candidatePath)) {
-    try {
-      unlinkSync3(candidatePath);
-    } catch {
-    }
-    return;
-  }
-  if (alreadyApplied(db, promptHash)) {
-    process.stderr.write(
-      `[massu] team rule ${promptHash} was revoked by your org \u2014 consider reverting it.
-`
-    );
-  }
-}
-function materializeCandidate(db, projectRoot, candidatePath, p, orgId, home) {
-  const promptText = p.draft_text.replace(/\n+/g, " ").slice(0, 200) || `team rule ${p.prompt_hash}`;
-  const applyMac = computePromotionApplyMac(
-    { origin: "team", org_id: orgId, prompt_hash: p.prompt_hash, destination: p.destination, draft_text: p.draft_text },
-    home
-  );
-  const sidecar = {
-    // Standard RuleCandidatePayload fields (so `/massu-rule approve` → readCandidate
-    // → validateCandidatePayload passes), synthesized from the promotion.
-    prompt: promptText,
-    prompt_hash: p.prompt_hash,
-    score: clampScore(p.score),
-    signals: sanitizeSignals(p.signals),
-    prior_turn_files: [],
-    timestamp: p.promoted_at,
-    session_id: `team:${p.promoted_by}`,
-    // Provenance (PB-004): the applier's team-origin gate keys on this. PA3-005:
-    // a hardened materialization sets `hardened: true` so the applier's hardened
-    // apply-gate (PA3-004) engages. `review_attestation` is intentionally NOT
-    // copied from the publisher here — the RECEIVER's `/massu-rule review` records
-    // ITS OWN two-operator + render-only ack into provenance.review_attestation
-    // before apply; until then the gate refuses (hardened-PENDING).
-    provenance: {
-      origin: "team",
-      org_id: orgId,
-      promoted_by: p.promoted_by,
-      promoted_at: p.promoted_at,
-      signature_verified: true,
-      ...applyMac ? { apply_mac: applyMac } : {},
-      ...p.hardened === true ? { hardened: true } : {}
-    },
-    // Extra fields the `/massu-rule approve` flow reads to drive the apply (the
-    // publisher already decided destination + body). validateCandidatePayload
-    // ignores unknown keys. `publisher_review_attestation` is retained for the
-    // receiver's review UI (display only — never the apply-gate authority).
-    destination: p.destination,
-    draft_text: p.draft_text,
-    ...p.review_attestation !== void 0 ? { publisher_review_attestation: p.review_attestation } : {}
-  };
-  const dir = dirname10(candidatePath);
-  if (!existsSync12(dir)) mkdirSync9(dir, { recursive: true });
-  writeFileSync6(candidatePath, JSON.stringify(sidecar, null, 2), "utf-8");
-  try {
-    shareObservation(db, p.promoted_by, getProjectName(), "rule_promotion", promptText, {
-      filePath: void 0,
-      module: p.destination
-    });
-  } catch {
-  }
-}
-function clampScore(score) {
-  if (typeof score !== "number" || !Number.isFinite(score)) return 0;
-  return Math.max(-200, Math.min(200, score));
-}
-function sanitizeSignals(signals) {
-  if (!Array.isArray(signals)) return [];
-  const out = [];
-  for (const s of signals) {
-    if (!s || typeof s !== "object") continue;
-    const sig = s;
-    out.push({
-      name: typeof sig.name === "string" ? sig.name : "unknown",
-      baseWeight: typeof sig.baseWeight === "number" ? sig.baseWeight : 0,
-      applied: typeof sig.applied === "number" ? sig.applied : 0,
-      ...typeof sig.evidence === "string" ? { evidence: sig.evidence } : {}
-    });
-  }
-  return out;
-}
-function getProjectName() {
-  try {
-    return getConfig().project?.name ?? "massu";
-  } catch {
-    return "massu";
-  }
-}
-function emitDropTelemetry(db, eventType, data) {
-  recordTelemetry(db, eventType, data);
-  process.stderr.write(
-    `[massu] team-shared promotion pull: dropped envelope (${eventType}). A signed/org-matched response is required \u2014 see massu.ai for details.
-`
-  );
-}
-function failSync(db, reason) {
-  recordTelemetry(db, "team_promotion_sync_failed", { reason });
-  process.stderr.write(
-    `[massu] team-shared promotion pull FAILED (${reason}). This is NOT "nothing to sync" \u2014 the cloud was unreachable or rejected the request; promotions were NOT refreshed this run.
-`
-  );
-  return { ...ZERO, sync_error: reason };
-}
-
-// src/shared-memory-sync.ts
-init_config();
-import { homedir as homedir10 } from "os";
-
-// src/memory-repo-identity.ts
-init_config();
-init_memory_db();
-import { randomUUID as randomUUID2 } from "crypto";
-var REPO_ID_META_KEY = "repo_id";
-var SHARED_PIN_META_PREFIX = "shared_pin:";
-var UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-function getRepoId(db) {
-  const v = getMemoryMeta(db, REPO_ID_META_KEY);
-  return v && UUID_RE.test(v) ? v : null;
-}
-function mintRepoId(db) {
-  const existing = getRepoId(db);
-  if (existing) return existing;
-  const id = randomUUID2();
-  setMemoryMeta(db, REPO_ID_META_KEY, id);
-  return id;
-}
-function deriveRepoLabel(projectName) {
-  if (!projectName || !projectName.trim()) return "repo";
-  const slug = deriveSlug(projectName);
-  return slug && SLUG_ALLOWED.test(slug) ? slug : "repo";
-}
-function getRepoLabel() {
-  return deriveRepoLabel(getConfig().project.name);
-}
-function getSharedPin(db, originRepoId) {
-  return getMemoryMeta(db, SHARED_PIN_META_PREFIX + originRepoId);
-}
-function tofuPinSharedFingerprint(db, originRepoId, fingerprint) {
-  const existing = getSharedPin(db, originRepoId);
-  if (existing) return existing;
-  setMemoryMeta(db, SHARED_PIN_META_PREFIX + originRepoId, fingerprint);
-  return fingerprint;
-}
-
-// src/memory-repos-registry.ts
-import {
-  chmodSync as chmodSync5,
-  existsSync as existsSync13,
-  mkdirSync as mkdirSync10,
-  readFileSync as readFileSync9,
-  writeFileSync as writeFileSync7
-} from "fs";
-import { homedir as homedir7 } from "os";
-import { dirname as dirname11, join as join7 } from "path";
-var REPOS_REGISTRY_VERSION = 1;
-function reposRegistryPath(home = homedir7()) {
-  return join7(home, ".massu", "repos.json");
-}
-function emptyRegistry() {
-  return { version: REPOS_REGISTRY_VERSION, repos: [] };
-}
-function readReposRegistry(home = homedir7()) {
-  const p = reposRegistryPath(home);
-  if (!existsSync13(p)) return emptyRegistry();
-  try {
-    const parsed = JSON.parse(readFileSync9(p, "utf-8"));
-    if (!parsed || typeof parsed !== "object") return emptyRegistry();
-    const r2 = parsed;
-    if (!Array.isArray(r2.repos)) return emptyRegistry();
-    const repos = r2.repos.filter(
-      (e) => !!e && typeof e === "object" && typeof e.repo_id === "string" && typeof e.label === "string"
-    );
-    return { version: typeof r2.version === "number" ? r2.version : REPOS_REGISTRY_VERSION, repos };
-  } catch {
-    return emptyRegistry();
-  }
-}
-function findRepoByLabel(home, label) {
-  return readReposRegistry(home).repos.find((e) => e.label === label) ?? null;
-}
-function upsertRepoRegistration(entry, home = homedir7()) {
-  const registry = readReposRegistry(home);
-  const next = registry.repos.filter((e) => e.repo_id !== entry.repo_id);
-  next.push(entry);
-  const out = { version: REPOS_REGISTRY_VERSION, repos: next };
-  const p = reposRegistryPath(home);
-  mkdirSync10(dirname11(p), { recursive: true, mode: 448 });
-  writeFileSync7(p, JSON.stringify(out, null, 2), { mode: 384 });
-  chmodSync5(p, 384);
-}
-
-// src/security/local-share-verifier.ts
-import { homedir as homedir9 } from "os";
-
-// src/security/local-share-signer.ts
-import {
-  chmodSync as chmodSync6,
-  existsSync as existsSync14,
-  mkdirSync as mkdirSync11,
-  readFileSync as readFileSync10,
-  writeFileSync as writeFileSync8
-} from "fs";
-import { homedir as homedir8 } from "os";
-import { join as join8 } from "path";
-import {
-  createHash as createHash3,
-  createPrivateKey,
-  createPublicKey as createPublicKey2,
-  generateKeyPairSync,
-  sign as cryptoSign
-} from "crypto";
-
-// src/shared-memory-envelope.ts
-import { createHash as createHash2 } from "crypto";
-var SHARED_MEMORY_KIND = "massu.shared-memory.v1";
-var SHARED_MEMORY_SIGNATURE_PAYLOAD_KEYS = [
-  "issued_at",
-  "kind",
-  "origin_repo_id",
-  "origin_repo_label",
-  "records_json",
-  "revokes_json",
-  "seq"
-];
-function canonicalizeSharedMemoryEnvelope(body) {
-  const keys = SHARED_MEMORY_SIGNATURE_PAYLOAD_KEYS;
-  const canonicalObj = {};
-  for (const k of keys) {
-    canonicalObj[k] = body[k];
-  }
-  return JSON.stringify(canonicalObj, [...keys].sort());
-}
-function hashSharedMemoryRecord(record) {
-  const canonical2 = JSON.stringify({
-    created_at_epoch: record.created_at_epoch,
-    detail: record.detail,
-    importance: record.importance,
-    superseded_by_hash: record.superseded_by_hash,
-    title: record.title,
-    type: record.type
-  });
-  return createHash2("sha256").update(canonical2, "utf-8").digest("hex");
-}
-
-// src/security/local-share-signer.ts
-function localShareKeyDir(home = homedir8()) {
-  return join8(home, ".massu", "keys");
-}
-function localSharePrivKeyPath(home = homedir8()) {
-  return join8(localShareKeyDir(home), "local-share.key");
-}
-function localSharePubKeyPath(home = homedir8()) {
-  return join8(localShareKeyDir(home), "local-share.pub");
-}
-var SPKI_ED25519_PREFIX_LEN = 12;
-function ensureLocalShareKeypair(home = homedir8()) {
-  const privPath = localSharePrivKeyPath(home);
-  if (existsSync14(privPath)) return;
-  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-  const privPem = privateKey.export({ format: "pem", type: "pkcs8" });
-  const pubPem = publicKey.export({ format: "pem", type: "spki" });
-  mkdirSync11(localShareKeyDir(home), { recursive: true, mode: 448 });
-  writeFileSync8(privPath, privPem, { mode: 384 });
-  chmodSync6(privPath, 384);
-  writeFileSync8(localSharePubKeyPath(home), pubPem, { mode: 420 });
-}
-function readLocalSharePublicKeyRaw(home = homedir8()) {
-  const pubPem = readFileSync10(localSharePubKeyPath(home), "utf-8");
-  const der = createPublicKey2(pubPem).export({ format: "der", type: "spki" });
-  return Uint8Array.from(der.subarray(SPKI_ED25519_PREFIX_LEN));
-}
-function localSharePubkeyFingerprint(home = homedir8()) {
-  return createHash3("sha256").update(Buffer.from(readLocalSharePublicKeyRaw(home))).digest("hex");
-}
-function signSharedMemoryEnvelope(body, home = homedir8()) {
-  ensureLocalShareKeypair(home);
-  const privPem = readFileSync10(localSharePrivKeyPath(home), "utf-8");
-  const privKey = createPrivateKey(privPem);
-  const canonical2 = canonicalizeSharedMemoryEnvelope(body);
-  const signature = cryptoSign(null, Buffer.from(canonical2, "utf-8"), privKey).toString("base64");
-  return {
-    ...body,
-    _signature: signature,
-    _signature_alg: "ed25519",
-    _signature_payload_keys: SHARED_MEMORY_SIGNATURE_PAYLOAD_KEYS,
-    _signature_pubkey_fingerprint: localSharePubkeyFingerprint(home)
-  };
-}
-
-// src/security/local-share-verifier.ts
-function verifyLocalShareEnvelope(envelope, pinnedFingerprint, home = homedir9()) {
-  let key;
-  try {
-    const pubkeyBytes = readLocalSharePublicKeyRaw(home);
-    key = {
-      pubkeyBytes,
-      // The fingerprint of the key we are ABOUT to verify with (the on-disk key).
-      fingerprintHex: localSharePubkeyFingerprint(home),
-      // The trusted set comes from the PIN — a different artifact than the key.
-      // If the on-disk key was swapped, fingerprintHex ∉ this set → the core's
-      // self-check fails → hard drop. This Set is deliberately NOT built from
-      // `fingerprintHex`/`pubkeyBytes` (that would be vacuous — defect D4).
-      knownFingerprints: /* @__PURE__ */ new Set([pinnedFingerprint]),
-      keyLabel: "local-share"
-    };
-  } catch (err) {
-    return {
-      kind: "error",
-      reason: `local-share pubkey unavailable: ${err instanceof Error ? err.message : String(err)}`
-    };
-  }
-  return verifyEd25519SignedEnvelope(key, envelope);
-}
-
-// src/shared-memory-sync.ts
-init_memory_db();
-
-// src/shared-memory-audit.ts
-function latestSessionId(db) {
-  try {
-    const row = db.prepare(`SELECT session_id FROM sessions ORDER BY started_at_epoch DESC LIMIT 1`).get();
-    return row?.session_id ?? null;
-  } catch {
-    return null;
-  }
-}
-function writeSharedAudit(db, eventType, evidence, metadata, actor = "hook") {
-  const sessionId = latestSessionId(db);
-  if (!sessionId) return;
-  try {
-    db.prepare(
-      `INSERT INTO audit_log (session_id, event_type, actor, evidence, metadata)
-       VALUES (?, ?, ?, ?, ?)`
-    ).run(sessionId, eventType, actor, evidence, JSON.stringify(metadata));
-  } catch {
-  }
-}
-
-// src/shared-memory-sync.ts
-var REPO_ID_RE = /^[0-9a-f-]{36}$/;
-var SHARED_CURSOR_PREFIX = "shared_cursor:";
-var ZERO_IMPORT = { imported: 0, dropped: 0, revoked: 0, skipped: 0 };
-async function importSharedMemories(db, transport, opts = {}) {
-  const home = opts.home ?? homedir10();
-  const nowEpoch = opts.nowEpoch ?? Math.floor(Date.now() / 1e3);
-  const config = getConfig();
-  const tier = opts.tier ?? getCachedTierReadOnly(db);
-  if (!entitledForCrossRepoSurfacing(tier)) return { ...ZERO_IMPORT };
-  const subscribe = opts.subscribe ?? config.memory?.share?.subscribe ?? [];
-  if (!Array.isArray(subscribe) || subscribe.length === 0) return { ...ZERO_IMPORT };
-  const ownRepoId = getRepoId(db);
-  const result = { ...ZERO_IMPORT };
-  for (const subscribedLabel of subscribe) {
-    const entry = findRepoByLabel(home, subscribedLabel);
-    if (!entry || !REPO_ID_RE.test(entry.repo_id)) continue;
-    const originRepoId = entry.repo_id;
-    if (ownRepoId && originRepoId === ownRepoId) continue;
-    const pinned = getSharedPin(db, originRepoId) ?? tofuPinSharedFingerprint(db, originRepoId, entry.pubkey_fingerprint);
-    const cursorKey2 = SHARED_CURSOR_PREFIX + originRepoId;
-    const since = parseCursor2(getMemoryMeta(db, cursorKey2));
-    let envelopes;
-    try {
-      envelopes = await transport.fetchSince(originRepoId, since);
-    } catch {
-      continue;
-    }
-    let maxSeq = since;
-    const advancePast = (env) => {
-      if (typeof env.seq === "number" && env.seq > maxSeq) maxSeq = env.seq;
-    };
-    for (const env of envelopes) {
-      const verdict = verifyLocalShareEnvelope(env, pinned, home);
-      if (verdict.kind !== "valid") {
-        result.dropped += 1;
-        drop(db, "bad_signature", { kind: verdict.kind, origin: originRepoId });
-        if (verdict.kind === "bad_signature") advancePast(env);
-        continue;
-      }
-      if (!hasSignedLoadBearingKeys(env)) {
-        result.dropped += 1;
-        drop(db, "unsigned_field", { origin: originRepoId });
-        advancePast(env);
-        continue;
-      }
-      if (env.origin_repo_id !== originRepoId) {
-        result.dropped += 1;
-        drop(db, "origin_mismatch", { expected: originRepoId, got: env.origin_repo_id });
-        advancePast(env);
-        continue;
-      }
-      if (ownRepoId && env.origin_repo_id === ownRepoId) {
-        result.dropped += 1;
-        advancePast(env);
-        continue;
-      }
-      advancePast(env);
-      for (const revokedHash of parseStringArray(env.revokes_json)) {
-        if (applyRevocation(db, revokedHash, nowEpoch)) result.revoked += 1;
-      }
-      const originLabel = deriveRepoLabel(entry.label);
-      for (const rec of parseRecords(env.records_json)) {
-        if (!isWellFormedRecord(rec)) {
-          result.dropped += 1;
-          drop(db, "malformed_record", { origin: originRepoId });
-          continue;
-        }
-        const computed = hashSharedMemoryRecord(stripHash(rec));
-        if (computed !== rec.record_hash) {
-          result.dropped += 1;
-          drop(db, "record_hash_mismatch", { origin: originRepoId });
-          continue;
-        }
-        if (pendingExists(db, rec.record_hash)) {
-          result.skipped += 1;
-          continue;
-        }
-        insertPending(db, rec, env, originRepoId, originLabel, nowEpoch);
-        result.imported += 1;
-        writeSharedAudit(db, "shared_memory_imported", `pending from ${originLabel}`, {
-          record_hash: rec.record_hash,
-          origin_repo_id: originRepoId
-        });
-      }
-    }
-    if (maxSeq > since) setMemoryMeta(db, cursorKey2, String(maxSeq));
-  }
-  return result;
-}
-var SIGNED_LOAD_BEARING_KEYS = ["origin_repo_id", "records_json", "revokes_json"];
-function hasSignedLoadBearingKeys(env) {
-  const signed = Array.isArray(env._signature_payload_keys) ? env._signature_payload_keys : [];
-  return SIGNED_LOAD_BEARING_KEYS.every((k) => signed.includes(k));
-}
-function parseCursor2(raw) {
-  if (raw === null) return 0;
-  const n = Number(raw);
-  return Number.isInteger(n) && n >= 0 ? n : 0;
-}
-function parseStringArray(json) {
-  try {
-    const v = JSON.parse(json);
-    return Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
-  } catch {
-    return [];
-  }
-}
-function parseRecords(json) {
-  try {
-    const v = JSON.parse(json);
-    return Array.isArray(v) ? v : [];
-  } catch {
-    return [];
-  }
-}
-function isWellFormedRecord(r2) {
-  if (!r2 || typeof r2 !== "object") return false;
-  const o = r2;
-  return typeof o.record_hash === "string" && typeof o.type === "string" && typeof o.title === "string" && typeof o.detail === "string" && typeof o.importance === "number" && typeof o.created_at_epoch === "number" && (o.superseded_by_hash === null || typeof o.superseded_by_hash === "string");
-}
-function stripHash(r2) {
-  return {
-    type: r2.type,
-    title: r2.title,
-    detail: r2.detail,
-    importance: r2.importance,
-    created_at_epoch: r2.created_at_epoch,
-    superseded_by_hash: r2.superseded_by_hash
-  };
-}
-function pendingExists(db, recordHash) {
-  return !!db.prepare(`SELECT 1 FROM shared_memory_pending WHERE record_hash = ? LIMIT 1`).get(recordHash);
-}
-function loadPending(db, recordHash) {
-  return db.prepare(
-    `SELECT id, record_hash, origin_repo_id, origin_repo_label, envelope_raw, record_json,
-                accepted_at_epoch, refused_at_epoch, expired_at_epoch
-           FROM shared_memory_pending WHERE record_hash = ? LIMIT 1`
-  ).get(recordHash) ?? null;
-}
-function insertPending(db, rec, env, originRepoId, originLabel, nowEpoch) {
-  db.prepare(
-    `INSERT OR IGNORE INTO shared_memory_pending
-       (record_hash, origin_repo_id, origin_repo_label, envelope_raw, record_json, received_at_epoch)
-     VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(rec.record_hash, originRepoId, originLabel, JSON.stringify(env), JSON.stringify(rec), nowEpoch);
-}
-function applyRevocation(db, recordHash, nowEpoch) {
-  const row = loadPending(db, recordHash);
-  if (!row) return false;
-  let changed = false;
-  if (row.accepted_at_epoch !== null) {
-    const iso = new Date(nowEpoch * 1e3).toISOString();
-    const res = db.prepare(
-      `UPDATE observations
-            SET valid_to = ?, expired_at = ?, valid_to_epoch = ?, expired_at_epoch = ?
-          WHERE origin = ?
-            AND expired_at IS NULL
-            AND json_extract(evidence, '$.record_hash') = ?`
-    ).run(iso, iso, nowEpoch, nowEpoch, `repo:${row.origin_repo_id}`, recordHash);
-    changed = res.changes > 0;
-  }
-  const p = db.prepare(`UPDATE shared_memory_pending SET expired_at_epoch = ? WHERE record_hash = ? AND expired_at_epoch IS NULL`).run(nowEpoch, recordHash);
-  changed = changed || p.changes > 0;
-  if (changed) writeSharedAudit(db, "shared_memory_revoked", `revoked ${recordHash}`, { record_hash: recordHash });
-  return changed;
-}
-function drop(db, reason, meta) {
-  recordTelemetry(db, "shared_memory_dropped", { reason, ...meta });
-  writeSharedAudit(db, "shared_memory_dropped", `dropped: ${reason}`, { reason, ...meta });
-}
-
-// src/shared-memory-export.ts
-init_config();
-import { homedir as homedir11 } from "os";
-import { join as join9, dirname as dirname12 } from "path";
-import { mkdirSync as mkdirSync12, chmodSync as chmodSync7, writeFileSync as writeFileSync9, renameSync as renameSync3, openSync as openSync3, fsyncSync as fsyncSync3, closeSync as closeSync3 } from "fs";
-
-// src/consolidation-config.ts
-init_config();
-var DEFAULT_CONSOLIDATION_CONFIG = {
-  enabled: true,
-  sessionSweepEnabled: true,
-  // llmEndpoint / llmModel deliberately UNSET: the shipped default is
-  // zero-LLM, zero-network, works offline on any machine.
-  summarizeAfterDays: 5,
-  // inside the 7-day conversation_turns prune window
-  retentionDays: 90,
-  importanceFloor: 2,
-  protectedTypes: ["decision", "cr_violation", "incident_near_miss"],
-  usageWarmupDays: 30,
-  usageDecay: 0.9,
-  reweightIntervalDays: 1,
-  promoteMinOccurrences: 3,
-  budgetMs: 3e3,
-  suggestUpgrades: true,
-  suggestIntervalDays: 30
-};
-function resolveConsolidationConfig() {
-  try {
-    const c = getConfig().memory?.consolidation;
-    if (!c) return { ...DEFAULT_CONSOLIDATION_CONFIG };
-    return { ...DEFAULT_CONSOLIDATION_CONFIG, ...c };
-  } catch {
-    return { ...DEFAULT_CONSOLIDATION_CONFIG };
-  }
-}
-
-// src/memory-llm.ts
-var LLM_API_KEY_ENV = "MASSU_MEMORY_LLM_API_KEY";
-var DEFAULT_BUDGET_MS = 2e4;
-var DEFAULT_MAX_CHARS = 900;
-var NOISE_PATTERNS = [
-  /<command-(name|message|args)>/i,
-  /<local-command-[^>]*>/i,
-  /^\s*<[a-z-]+>\s*$/i,
-  /^\s*(ok|okay|thanks|thank you|yes|no|yep|nope|sure|continue|proceed|go ahead)\s*[.!]?\s*$/i,
-  /^\s*\/[a-z-]+\s*$/i,
-  // a bare slash-command invocation
-  /system-reminder/i
-];
-function isSummarizableSignal(text) {
-  const t2 = text.trim();
-  if (t2.length < 25) return false;
-  return !NOISE_PATTERNS.some((re) => re.test(t2));
-}
-var CREDENTIAL_LABELS = ["api[_-]?key", "secret", "password", "token"];
-var LABELLED_CREDENTIAL = new RegExp(
-  `\\b[A-Za-z0-9_-]*(?:${CREDENTIAL_LABELS.join("|")})["'\\s:=]+[A-Za-z0-9_\\-/+]{16,}`,
-  "gi"
-);
-var SECRET_PATTERNS = [
-  [/\bms_live_[A-Za-z0-9_-]{6,}/g, "ms_live_[REDACTED]", "MASSU_LIVE_KEY"],
-  [/\bsk-[A-Za-z0-9_-]{16,}/g, "sk-[REDACTED]", "OPENAI_STYLE_KEY"],
-  [/\b(gh[pousr]|github_pat)_[A-Za-z0-9_]{16,}/g, "[REDACTED_TOKEN]", "GITHUB_TOKEN"],
-  [/\bsbp_[A-Za-z0-9]{16,}/g, "sbp_[REDACTED]", "SUPABASE_TOKEN"],
-  [/\bAKIA[0-9A-Z]{12,}/g, "[REDACTED_AWS_KEY]", "AWS_ACCESS_KEY"],
-  [
-    /\bey[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}/g,
-    "[REDACTED_JWT]",
-    "JWT"
-  ],
-  [LABELLED_CREDENTIAL, "[REDACTED_CREDENTIAL]", "LABELLED_CREDENTIAL"]
-];
-function redactSecrets(text) {
-  let out = text;
-  for (const [re, replacement] of SECRET_PATTERNS) out = out.replace(re, replacement);
-  return out;
-}
-function containsSecret(text) {
-  for (const [re, , name] of SECRET_PATTERNS) {
-    re.lastIndex = 0;
-    const hit = re.test(text);
-    re.lastIndex = 0;
-    if (hit) return { matched: true, patternName: name };
-  }
-  return { matched: false };
-}
-function extractiveSummary(sources, maxChars = DEFAULT_MAX_CHARS) {
-  const cleaned = sources.map((s, i) => ({ ...s, i, text: s.text.replace(/\s+/g, " ").trim() })).filter((s) => isSummarizableSignal(s.text));
-  if (cleaned.length === 0) return "";
-  const ranked = [...cleaned].sort((a, b) => b.weight - a.weight || a.i - b.i);
-  const picked = [];
-  let used = 0;
-  for (const s of ranked) {
-    const cost = s.text.length + 1;
-    if (used + cost > maxChars) continue;
-    picked.push(s);
-    used += cost;
-  }
-  if (picked.length === 0) {
-    return ranked[0].text.slice(0, maxChars);
-  }
-  picked.sort((a, b) => a.i - b.i);
-  return picked.map((s) => s.text).join(" ");
-}
-async function summarizeViaEndpoint(endpoint, model, material, budgetMs, maxChars) {
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), budgetMs);
-    const apiKey = process.env[LLM_API_KEY_ENV];
-    const headers = { "content-type": "application/json" };
-    if (apiKey) headers["authorization"] = `Bearer ${apiKey}`;
-    let resp;
-    try {
-      resp = await fetch(`${endpoint.replace(/\/+$/, "")}/v1/chat/completions`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          model,
-          // a NAME/ALIAS the user configured — never a physical model id
-          messages: [
-            {
-              role: "system",
-              content: "You distill a software engineering session into ONE durable lesson a developer will read months later. Be concrete and factual. State what broke, what was tried and rejected, and what actually worked. Invent nothing that is not in the input."
-            },
-            { role: "user", content: material }
-          ],
-          max_tokens: 400,
-          temperature: 0.2
-        }),
-        signal: controller.signal
-      });
-    } finally {
-      clearTimeout(timer);
-    }
-    if (!resp.ok) return null;
-    const data = await resp.json();
-    const text = data.choices?.[0]?.message?.content;
-    if (typeof text !== "string" || !text.trim()) return null;
-    return text.trim().slice(0, maxChars);
-  } catch {
-    return null;
-  }
-}
-async function summarizeText(sources, opts = {}) {
-  const cfg = opts.config ?? resolveConsolidationConfig();
-  const maxChars = opts.maxChars ?? DEFAULT_MAX_CHARS;
-  const budgetMs = opts.budgetMs ?? DEFAULT_BUDGET_MS;
-  const extractive = extractiveSummary(sources, maxChars);
-  if (!cfg.llmEndpoint || !cfg.llmModel || !extractive) {
-    return { text: extractive, tier: "extractive" };
-  }
-  const material = redactSecrets(
-    sources.map((s) => s.text.replace(/\s+/g, " ").trim()).filter(Boolean).join("\n")
-  );
-  const viaModel = await summarizeViaEndpoint(
-    cfg.llmEndpoint,
-    cfg.llmModel,
-    material,
-    budgetMs,
-    maxChars
-  );
-  return viaModel ? { text: viaModel, tier: "model" } : { text: extractive, tier: "extractive" };
-}
-
-// src/shared-memory-export.ts
-init_memory_db();
-var DEFAULT_EXPORT_CAPS = {
-  maxRecords: 200,
-  maxBytesPerRecord: 16384,
-  maxTotalBytes: 512e3
-};
-var EXPORT_SEQ_KEY = "shared_export_seq";
-var BACKUP_DONE_KEY = "shared_backup_at";
-function zero(enabled) {
-  return { enabled, published: false, exported: 0, refused: 0, refusals: [], seq: null };
-}
-function ensureSharingBackup(db, repoId, home, nowEpoch, backupDirOverride) {
-  if (getMemoryMeta(db, BACKUP_DONE_KEY)) return;
-  const backupDir = backupDirOverride ?? join9(home, ".massu", "shared", "backups", repoId);
-  const dest = join9(backupDir, `memory-${nowEpoch}.db`);
-  const snapshot = db.serialize();
-  mkdirSync12(dirname12(dest), { recursive: true, mode: 448 });
-  const tmp = `${dest}.tmp-${process.pid}`;
-  writeFileSync9(tmp, snapshot, { mode: 384 });
-  const fd = openSync3(tmp, "r+");
-  fsyncSync3(fd);
-  closeSync3(fd);
-  renameSync3(tmp, dest);
-  chmodSync7(dest, 384);
-  setMemoryMeta(db, BACKUP_DONE_KEY, String(nowEpoch));
-}
-async function exportSharedMemories(db, transport, opts = {}) {
-  const home = opts.home ?? homedir11();
-  const nowEpoch = opts.nowEpoch ?? Math.floor(Date.now() / 1e3);
-  const caps = opts.caps ?? DEFAULT_EXPORT_CAPS;
-  const config = getConfig();
-  const shareEnabled = opts.shareEnabled ?? config.memory?.share?.enabled ?? false;
-  if (!shareEnabled) return zero(false);
-  const tier = opts.tier ?? getCachedTierReadOnly(db);
-  if (!entitledForCrossRepoSurfacing(tier)) return zero(true);
-  const repoId = getRepoId(db) ?? mintRepoId(db);
-  const label = getRepoLabel();
-  ensureLocalShareKeypair(home);
-  const fingerprint = localSharePubkeyFingerprint(home);
-  upsertRepoRegistration(
-    {
-      repo_id: repoId,
-      label,
-      pubkey_fingerprint: fingerprint,
-      last_seen_path: getProjectRoot(),
-      share_enabled: true
-    },
-    home
-  );
-  try {
-    ensureSharingBackup(db, repoId, home, nowEpoch, opts.backupDir);
-  } catch (err) {
-    recordTelemetry(db, "shared_memory_export_refused", {
-      reason: "backup_failed",
-      detail: err instanceof Error ? err.message : String(err)
-    });
-    auditExportRefused(db, null, "backup_failed");
-    return { ...zero(true), refused: 1, refusals: [{ observation_id: null, reason: "backup_failed" }] };
-  }
-  const rows = db.prepare(
-    `SELECT id, type, title, detail, importance, created_at_epoch, origin
-         FROM observations
-        WHERE shareable = 1
-        ORDER BY id
-        LIMIT ?`
-  ).all(caps.maxRecords + 1);
-  if (rows.length > caps.maxRecords) {
-    recordTelemetry(db, "shared_memory_export_refused", { reason: "too_many_records", count: rows.length });
-    auditExportRefused(db, null, "too_many_records");
-    return { ...zero(true), refused: 1, refusals: [{ observation_id: null, reason: "too_many_records" }] };
-  }
-  const wasExported = db.prepare(`SELECT 1 FROM shared_memory_outbound WHERE record_hash = ? LIMIT 1`);
-  const refusals = [];
-  const records = [];
-  const outboundInserts = [];
-  for (const r2 of rows) {
-    if (!isLocalOrigin(r2.origin)) {
-      refusals.push({ observation_id: r2.id, reason: "non_local_origin" });
-      auditExportRefused(db, r2.id, "non_local_origin");
-      continue;
-    }
-    const title = r2.title ?? "";
-    const detail = r2.detail ?? "";
-    const sTitle = containsSecret(title);
-    const sDetail = containsSecret(detail);
-    if (sTitle.matched || sDetail.matched) {
-      const reason = `secret:${sTitle.patternName ?? sDetail.patternName}`;
-      refusals.push({ observation_id: r2.id, reason });
-      auditExportRefused(db, r2.id, reason);
-      continue;
-    }
-    if (home && (title.includes(home) || detail.includes(home))) {
-      refusals.push({ observation_id: r2.id, reason: "home_path" });
-      auditExportRefused(db, r2.id, "home_path");
-      continue;
-    }
-    const base = {
-      type: r2.type,
-      title,
-      detail,
-      importance: r2.importance,
-      created_at_epoch: r2.created_at_epoch,
-      superseded_by_hash: null
-    };
-    const record_hash = hashSharedMemoryRecord(base);
-    if (wasExported.get(record_hash)) continue;
-    const recordBytes = Buffer.byteLength(JSON.stringify({ ...base, record_hash }), "utf-8");
-    if (recordBytes > caps.maxBytesPerRecord) {
-      refusals.push({ observation_id: r2.id, reason: "record_too_large" });
-      auditExportRefused(db, r2.id, "record_too_large");
-      continue;
-    }
-    records.push({ ...base, record_hash });
-    outboundInserts.push({ hash: record_hash, id: r2.id });
-  }
-  const revokeRows = db.prepare(
-    `SELECT o.record_hash AS h
-         FROM shared_memory_outbound o
-         JOIN observations obs ON obs.id = o.observation_id
-        WHERE o.revoked_at_epoch IS NULL
-          AND obs.expired_at IS NOT NULL
-        LIMIT ?`
-  ).all(caps.maxRecords);
-  const revokedHashes = revokeRows.map((r2) => r2.h);
-  if (records.length === 0 && revokedHashes.length === 0) {
-    return { ...zero(true), refused: refusals.length, refusals };
-  }
-  const recordsJson = JSON.stringify(records);
-  if (Buffer.byteLength(recordsJson, "utf-8") > caps.maxTotalBytes) {
-    recordTelemetry(db, "shared_memory_export_refused", { reason: "envelope_too_large" });
-    auditExportRefused(db, null, "envelope_too_large");
-    return { ...zero(true), refused: refusals.length + 1, refusals: [...refusals, { observation_id: null, reason: "envelope_too_large" }] };
-  }
-  const seq = nextSeq(db);
-  const body = {
-    kind: SHARED_MEMORY_KIND,
-    origin_repo_id: repoId,
-    origin_repo_label: label,
-    seq,
-    issued_at: new Date(nowEpoch * 1e3).toISOString(),
-    records_json: recordsJson,
-    revokes_json: JSON.stringify(revokedHashes)
-  };
-  const envelope = signSharedMemoryEnvelope(body, home);
-  await transport.publish(envelope);
-  const insertOutbound = db.prepare(
-    `INSERT OR IGNORE INTO shared_memory_outbound (record_hash, observation_id, origin_repo_id, seq, exported_at_epoch)
-     VALUES (?, ?, ?, ?, ?)`
-  );
-  const markRevoked = db.prepare(
-    `UPDATE shared_memory_outbound SET revoked_at_epoch = ? WHERE record_hash = ? AND revoked_at_epoch IS NULL`
-  );
-  const commit = db.transaction(() => {
-    for (const o of outboundInserts) insertOutbound.run(o.hash, o.id, repoId, seq, nowEpoch);
-    for (const h of revokedHashes) markRevoked.run(nowEpoch, h);
-    setMemoryMeta(db, EXPORT_SEQ_KEY, String(seq));
-  });
-  commit();
-  recordTelemetry(db, "shared_memory_exported", { count: records.length, revoked: revokedHashes.length, seq });
-  auditExported(db, records.length, seq);
-  return { enabled: true, published: true, exported: records.length, refused: refusals.length, refusals, seq };
-}
-function nextSeq(db) {
-  const raw = getMemoryMeta(db, EXPORT_SEQ_KEY);
-  const last = raw !== null && Number.isInteger(Number(raw)) ? Number(raw) : 0;
-  return last + 1;
-}
-function auditExported(db, count, seq) {
-  writeSharedAudit(db, "shared_memory_exported", `exported ${count} record(s) at seq ${seq}`, { count, seq });
-}
-function auditExportRefused(db, obsId, reason) {
-  writeSharedAudit(db, "shared_memory_export_refused", `export refused: ${reason}`, { observation_id: obsId, reason });
-}
-
-// src/shared-memory-transport.ts
-import {
-  chmodSync as chmodSync8,
-  existsSync as existsSync15,
-  mkdirSync as mkdirSync13,
-  readdirSync as readdirSync2,
-  readFileSync as readFileSync11
-} from "fs";
-import { homedir as homedir12 } from "os";
-import { join as join10 } from "path";
-import { createHash as createHash4 } from "crypto";
-var REPO_ID_PATH_RE = /^[0-9a-f-]{36}$/;
-var CONTENT_HASH_RE = /^[0-9a-f]{64}$/;
-function sharedRootDir(home = homedir12()) {
-  return join10(home, ".massu", "shared");
-}
-function outboxDirFor(originRepoId, home = homedir12()) {
-  if (!REPO_ID_PATH_RE.test(originRepoId)) {
-    throw new Error(`refusing to use an unvalidated repo_id as a path component: ${originRepoId}`);
-  }
-  const rel = join10("outbox", originRepoId);
-  return assertContainedIn(sharedRootDir(home), rel, { allowNested: true });
-}
-function envelopeContentHash(env) {
-  return createHash4("sha256").update(JSON.stringify(env), "utf-8").digest("hex");
-}
-var LocalFsTransport = class {
-  constructor(home = homedir12()) {
-    this.home = home;
-  }
-  home;
-  async publish(env) {
-    const dir = outboxDirFor(env.origin_repo_id, this.home);
-    mkdirSync13(dir, { recursive: true, mode: 448 });
-    const hash = envelopeContentHash(env);
-    if (!CONTENT_HASH_RE.test(hash)) {
-      throw new Error(`refusing to write an envelope with a malformed content hash: ${hash}`);
-    }
-    const dest = assertContainedIn(dir, `${seqPrefix(env.seq)}-${hash}.json`, { allowNested: false });
-    atomicWriteFileSync(dest, JSON.stringify(env, null, 2));
-    chmodSync8(dest, 384);
-  }
-  async fetchSince(originRepoId, sinceSeq) {
-    if (!REPO_ID_PATH_RE.test(originRepoId)) return [];
-    let dir;
-    try {
-      dir = outboxDirFor(originRepoId, this.home);
-    } catch {
-      return [];
-    }
-    if (!existsSync15(dir)) return [];
-    const out = [];
-    for (const name of readdirSync2(dir)) {
-      if (!name.endsWith(".json")) continue;
-      const seqFromName = parseSeqPrefix(name);
-      if (seqFromName !== null && seqFromName <= sinceSeq) continue;
-      let env;
-      try {
-        const p = assertContainedIn(dir, name, { allowNested: false });
-        env = JSON.parse(readFileSync11(p, "utf-8"));
-      } catch {
-        continue;
-      }
-      if (typeof env?.seq === "number" && env.seq > sinceSeq) out.push(env);
-    }
-    out.sort((a, b) => a.seq - b.seq);
-    return out;
-  }
-};
-function seqPrefix(seq) {
-  const s = Number.isInteger(seq) && seq >= 0 ? seq : 0;
-  return String(s).padStart(16, "0");
-}
-function parseSeqPrefix(name) {
-  const m = name.match(/^(\d{1,16})-/);
-  return m ? Number(m[1]) : null;
-}
-
-// src/hooks/session-end.ts
-init_config();
-
-// src/analytics.ts
-init_config();
-var DEFAULT_WEIGHTS = {
-  bug_found: -5,
-  vr_failure: -10,
-  incident: -20,
-  cr_violation: -3,
-  vr_pass: 2,
-  clean_commit: 5,
-  successful_verification: 3
-};
-var DEFAULT_CATEGORIES = ["security", "architecture", "coupling", "tests", "rule_compliance"];
-function getWeights() {
-  return getConfig().analytics?.quality?.weights ?? DEFAULT_WEIGHTS;
-}
-function getCategories() {
-  return getConfig().analytics?.quality?.categories ?? DEFAULT_CATEGORIES;
-}
-function calculateQualityScore(db, sessionId) {
-  const weights = getWeights();
-  const categories = getCategories();
-  const observations = db.prepare(
-    "SELECT type, detail FROM observations WHERE session_id = ? LIMIT 10000"
+import { basename as basename3 } from "path";
+function cloudProjectName() {
+  const configured = getConfig().project?.name;
+  return configured && configured !== "my-project" ? configured : basename3(getProjectRoot());
+}
+var MAX_OBSERVATION_CHARS = 1e4;
+function buildCloudObservations(sessionId, observations) {
+  return observations.map((o, idx) => ({
+    local_observation_id: `${sessionId}_obs_${idx}`,
+    session_id: sessionId,
+    type: o.type,
+    content: (o.title + (o.detail ? `: ${o.detail}` : "")).slice(0, MAX_OBSERVATION_CHARS),
+    importance: o.importance ?? 3,
+    ...typeof o.created_at === "string" ? { created_at: o.created_at } : {}
+  }));
+}
+function buildCloudSession(db, sessionId) {
+  const s = db.prepare("SELECT started_at, ended_at FROM sessions WHERE session_id = ?").get(sessionId);
+  const { turns } = db.prepare("SELECT COUNT(*) AS turns FROM user_prompts WHERE session_id = ?").get(sessionId);
+  const cost = db.prepare(
+    "SELECT total_tokens, estimated_cost_usd, cost_status FROM session_costs WHERE session_id = ?"
+  ).get(sessionId);
+  const tools = db.prepare(
+    "SELECT DISTINCT tool_name FROM tool_cost_events WHERE session_id = ? ORDER BY tool_name LIMIT 500"
+  ).all(sessionId).map((r2) => r2.tool_name);
+  const days = db.prepare(
+    `
+    SELECT day, model, tokens, cost_usd, priced_responses, unpriced_responses
+    FROM session_cost_days WHERE session_id = ? AND day <> '' ORDER BY day, model LIMIT 5000`
   ).all(sessionId);
-  let score = 50;
-  const breakdown = Object.fromEntries(
-    categories.map((c) => [c, 0])
-  );
-  for (const obs of observations) {
-    const weight = weights[obs.type] ?? 0;
-    score += weight;
-    const desc = (obs.detail ?? "").toLowerCase();
-    for (const category of categories) {
-      if (desc.includes(category)) {
-        breakdown[category] += weight;
-      }
-    }
+  const out = { local_session_id: sessionId, project_name: cloudProjectName() };
+  const summary = db.prepare(
+    "SELECT request FROM session_summaries WHERE session_id = ? ORDER BY id DESC LIMIT 1"
+  ).get(sessionId)?.request;
+  if (summary) out.summary = summary;
+  if (s?.started_at) out.started_at = s.started_at;
+  if (s?.ended_at) out.ended_at = s.ended_at;
+  if (turns > 0) out.turns = turns;
+  if (cost && cost.total_tokens > 0) {
+    out.tokens_used = cost.total_tokens;
+    out.cost_status = cost.cost_status;
+    if (cost.cost_status !== "unknown") out.estimated_cost = cost.estimated_cost_usd;
   }
-  return {
-    score: Math.max(0, Math.min(100, score)),
-    breakdown
-  };
-}
-function storeQualityScore(db, sessionId, score, breakdown) {
-  db.prepare(`
-    INSERT INTO session_quality_scores
-    (session_id, score, security_score, architecture_score, coupling_score, test_score, rule_compliance_score)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    sessionId,
-    score,
-    breakdown.security ?? 0,
-    breakdown.architecture ?? 0,
-    breakdown.coupling ?? 0,
-    breakdown.tests ?? 0,
-    breakdown.rule_compliance ?? 0
-  );
-}
-function backfillQualityScores(db) {
-  const sessions = db.prepare(`
-    SELECT DISTINCT s.session_id
-    FROM sessions s
-    LEFT JOIN session_quality_scores q ON s.session_id = q.session_id
-    WHERE q.session_id IS NULL
-    LIMIT 100000
-  `).all();
-  let backfilled = 0;
-  for (const session of sessions) {
-    const { score, breakdown } = calculateQualityScore(db, session.session_id);
-    storeQualityScore(db, session.session_id, score, breakdown);
-    backfilled++;
-  }
-  return backfilled;
+  if (tools.length > 0) out.tools_used = tools;
+  if (days.length > 0) out.cost_days = days;
+  return out;
 }
 
 // src/cost-reprice.ts
 init_config();
-import { existsSync as existsSync16 } from "fs";
-import { dirname as dirname13, join as join11 } from "path";
+import { existsSync as existsSync9 } from "fs";
+import { dirname as dirname8, join as join6 } from "path";
 
 // src/db.ts
 init_db_driver();
@@ -6898,7 +5126,7 @@ function initDataSchema(db) {
 }
 
 // src/feature-cost-attribution.ts
-import { isAbsolute as isAbsolute2, relative as relative2, resolve as resolve8 } from "path";
+import { isAbsolute, relative, resolve as resolve5 } from "path";
 
 // src/sentinel-db.ts
 init_config();
@@ -6957,9 +5185,9 @@ function sessionFileTouches(memDb, sessionId, projectRoot) {
   }
   const touches = /* @__PURE__ */ new Map();
   for (const { file, n } of rows) {
-    const abs = isAbsolute2(file) ? file : resolve8(projectRoot, file);
-    const rel = relative2(projectRoot, abs);
-    const key = rel.startsWith("..") || isAbsolute2(rel) ? abs : rel;
+    const abs = isAbsolute(file) ? file : resolve5(projectRoot, file);
+    const rel = relative(projectRoot, abs);
+    const key = rel.startsWith("..") || isAbsolute(rel) ? abs : rel;
     touches.set(key, (touches.get(key) ?? 0) + Number(n));
   }
   return touches;
@@ -7002,7 +5230,7 @@ function attributeSessionCost(memDb, dataDb, sessionId, projectRoot) {
   const touches = sessionFileTouches(memDb, sessionId, projectRoot);
   const featuresOf = (file) => {
     const keys = getFeaturesByFile(dataDb, file).map((f) => f.feature_key);
-    if (!isAbsolute2(file)) keys.push(...getFeaturesByFile(dataDb, resolve8(projectRoot, file)).map((f) => f.feature_key));
+    if (!isAbsolute(file)) keys.push(...getFeaturesByFile(dataDb, resolve5(projectRoot, file)).map((f) => f.feature_key));
     return keys;
   };
   const rows = allocateSessionCost(touches, featuresOf, { tokens: cost.total_tokens, costUsd: cost.estimated_cost_usd });
@@ -7116,8 +5344,10 @@ function costTranscriptEntries(entries, opts = {}) {
     unpricedResponses: 0,
     unpricedModels: [],
     model: "",
+    days: [],
     lastMessageId: null
   };
+  const days = /* @__PURE__ */ new Map();
   const seen = /* @__PURE__ */ new Set();
   if (opts.skipMessageId) seen.add(opts.skipMessageId);
   const unpriced = /* @__PURE__ */ new Set();
@@ -7136,17 +5366,26 @@ function costTranscriptEntries(entries, opts = {}) {
     out.outputTokens += t2.output;
     out.cacheReadTokens += t2.cacheRead;
     out.cacheWriteTokens += t2.cacheWrite5m + t2.cacheWrite1h;
+    const day = /^\d{4}-\d{2}-\d{2}T/.test(entry.timestamp ?? "") ? entry.timestamp.slice(0, 10) : "";
+    const dayKey = `${day} ${msg.model ?? ""}`;
+    const bucket = days.get(dayKey) ?? { day, model: msg.model ?? "", tokens: 0, costUsd: 0, pricedResponses: 0, unpricedResponses: 0 };
+    days.set(dayKey, bucket);
+    bucket.tokens += t2.input + t2.output + t2.cacheRead + t2.cacheWrite5m + t2.cacheWrite1h;
     const dollars = priceResponse(resolveModelPrice(msg.model, overrides), usage);
     if (dollars === null) {
       out.unpricedResponses++;
+      bucket.unpricedResponses++;
       unpriced.add(msg.model ?? "unknown");
     } else {
       out.costUsd += dollars;
       out.pricedResponses++;
+      bucket.costUsd += dollars;
+      bucket.pricedResponses++;
     }
     if (msg.model) out.model = msg.model;
   }
   out.unpricedModels = [...unpriced].sort();
+  out.days = [...days.values()];
   return out;
 }
 function costStatusOf(priced, unpriced) {
@@ -7171,7 +5410,8 @@ function storeSessionCost(db, sessionId, slice, mode = "replace") {
     ...slice.unpricedModels
   ])].sort().join(",");
   const model = slice.model || String(prev?.model ?? "") || null;
-  db.prepare(`
+  db.transaction(() => {
+    db.prepare(`
     INSERT INTO session_costs
       (session_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
        total_tokens, estimated_cost_usd, priced_responses, unpriced_responses, unpriced_models,
@@ -7186,20 +5426,34 @@ function storeSessionCost(db, sessionId, slice, mode = "replace") {
       unpriced_models = excluded.unpriced_models, cost_status = excluded.cost_status,
       pricing_version = excluded.pricing_version
   `).run(
-    sessionId,
-    model,
-    input,
-    output,
-    cacheRead,
-    cacheWrite,
-    input + output + cacheRead + cacheWrite,
-    num("estimated_cost_usd") + slice.costUsd,
-    priced,
-    unpricedCount,
-    unpricedModels,
-    costStatusOf(priced, unpricedCount),
-    PRICING_VERSION
-  );
+      sessionId,
+      model,
+      input,
+      output,
+      cacheRead,
+      cacheWrite,
+      input + output + cacheRead + cacheWrite,
+      num("estimated_cost_usd") + slice.costUsd,
+      priced,
+      unpricedCount,
+      unpricedModels,
+      costStatusOf(priced, unpricedCount),
+      PRICING_VERSION
+    );
+    if (mode === "replace") db.prepare("DELETE FROM session_cost_days WHERE session_id = ?").run(sessionId);
+    const addDay = db.prepare(`
+    INSERT INTO session_cost_days
+      (session_id, day, model, tokens, cost_usd, priced_responses, unpriced_responses)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(session_id, day, model) DO UPDATE SET
+      tokens = tokens + excluded.tokens, cost_usd = cost_usd + excluded.cost_usd,
+      priced_responses = priced_responses + excluded.priced_responses,
+      unpriced_responses = unpriced_responses + excluded.unpriced_responses
+  `);
+    for (const d of slice.days) {
+      addDay.run(sessionId, d.day, d.model, d.tokens, d.costUsd, d.pricedResponses, d.unpricedResponses);
+    }
+  })();
 }
 function markSessionCostUnknown(db, sessionId) {
   db.prepare(`
@@ -7209,6 +5463,7 @@ function markSessionCostUnknown(db, sessionId) {
       total_tokens = 0, estimated_cost_usd = 0, priced_responses = 0, unpriced_responses = 0,
       unpriced_models = '', cost_status = 'unknown', pricing_version = excluded.pricing_version
   `).run(sessionId, PRICING_VERSION);
+  db.prepare("DELETE FROM session_cost_days WHERE session_id = ?").run(sessionId);
 }
 
 // src/cost-reprice.ts
@@ -7216,9 +5471,12 @@ var cursorKey = (sid) => `cost_processed_line:${sid}`;
 var lastIdKey = (sid) => `cost_last_message:${sid}`;
 var sessionLeaseKey = (sid) => `session_end_lease:${sid}`;
 async function updateSessionCost(db, sessionId, transcriptPath, attribute = attributeFeatureCosts) {
-  const row = db.prepare("SELECT pricing_version FROM session_costs WHERE session_id = ?").get(sessionId);
+  const row = db.prepare(`
+    SELECT pricing_version, total_tokens > 0 AND NOT EXISTS (
+      SELECT 1 FROM session_cost_days d WHERE d.session_id = c.session_id) AS undated
+    FROM session_costs c WHERE session_id = ?`).get(sessionId);
   const cursor = Number(getMemoryMeta(db, cursorKey(sessionId)) ?? "0") || 0;
-  const incremental = row?.pricing_version === PRICING_VERSION && cursor > 0;
+  const incremental = row?.pricing_version === PRICING_VERSION && !row.undated && cursor > 0;
   const from = incremental ? cursor : 0;
   const { entries, totalLines } = await parseTranscriptFrom(transcriptPath, from);
   const slice = costTranscriptEntries(entries, {
@@ -7242,8 +5500,8 @@ var attributeFeatureCosts = (db, sessionId) => {
 };
 function defaultTranscriptFor(sessionId) {
   if (!/^[A-Za-z0-9_-]+$/.test(sessionId)) return null;
-  const path = join11(dirname13(getResolvedPaths().memoryDir), `${sessionId}.jsonl`);
-  return existsSync16(path) ? path : null;
+  const path = join6(dirname8(getResolvedPaths().memoryDir), `${sessionId}.jsonl`);
+  return existsSync9(path) ? path : null;
 }
 async function repriceStoredSessions(db, opts = {}) {
   const deadlineAt = opts.deadlineAt ?? Infinity;
@@ -7287,9 +5545,2002 @@ async function repriceStoredSessions(db, opts = {}) {
   return out;
 }
 
+// src/cloud-history.ts
+init_hook_failure_signal();
+init_config();
+init_memory_db();
+var MAX_BATCH_BYTES = 7e5;
+var MAX_BATCH_SESSIONS = 20;
+var PACE_MS = 3200;
+var MIN_UPLOAD_MS = 3e3;
+var DATA_REFUSED = [400, 413, 422];
+var REFUSED_RETRY_MS = 24 * 60 * 60 * 1e3;
+async function priceFrom(db, sid, transcript) {
+  if (!tryAcquireMetaLease(db, sessionLeaseKey(sid), 120)) return;
+  try {
+    await updateSessionCost(db, sid, transcript);
+  } catch (err) {
+    recordHookFailure("cloud-history:price", err, { sessionId: sid });
+  } finally {
+    releaseMetaLease(db, sessionLeaseKey(sid));
+  }
+}
+function sessionIds(db, which, first) {
+  const sql = which === "all" ? "SELECT session_id FROM sessions WHERE ? > 0 ORDER BY session_id = ? DESC, started_at_epoch DESC LIMIT 100000" : `SELECT session_id FROM sessions WHERE '${UNSENT_PREFIX}' || session_id IN (
+         SELECT key FROM memory_meta WHERE value NOT LIKE 'refused:%' OR CAST(substr(value, 9) AS INTEGER) < ?)
+       ORDER BY session_id = ? DESC, started_at_epoch DESC LIMIT 1000`;
+  return db.prepare(sql).all(Date.now() - REFUSED_RETRY_MS, first).map((r2) => r2.session_id);
+}
+async function uploadHistory(db, opts) {
+  const out = { found: 0, sent: 0, refused: 0, withCost: 0 };
+  if (getConfig().cloud?.sync?.memory === false) {
+    out.stopped = "session uploads are turned off in this project (cloud.sync.memory)";
+    return out;
+  }
+  const ids = sessionIds(db, opts.which, opts.first ?? "");
+  const deadlineAt = opts.deadlineAt ?? Infinity;
+  const find = opts.findTranscript ?? defaultTranscriptFor;
+  let sessions = [];
+  let observations = [];
+  let complete = [];
+  let bytes = 0;
+  let lastSentAt = 0;
+  const refusals = /* @__PURE__ */ new Map();
+  const marks = /* @__PURE__ */ new Map();
+  const send = async (s, o) => {
+    if (opts.deadlineAt === void 0) {
+      const wait = lastSentAt + (opts.paceMs ?? PACE_MS) - Date.now();
+      if (wait > 0) await new Promise((r2) => setTimeout(r2, wait));
+    }
+    lastSentAt = Date.now();
+    const result = await syncToCloud(db, { sessions: s, observations: o }, {
+      enqueueOnFailure: false,
+      ...opts.deadlineAt === void 0 ? {} : { deadlineAt }
+    });
+    if (result.transmitted) return "sent";
+    if (DATA_REFUSED.includes(result.status ?? 0)) {
+      if (s.length === 1) {
+        const sid = s[0].local_session_id;
+        refusals.set(sid, result.error ?? "");
+        recordHookFailure("cloud-history:refused", new Error(result.error ?? "refused"), { sessionId: sid });
+      }
+      return "refused";
+    }
+    out.stopped = result.error ?? "cloud sync is not enabled for this project";
+    return "stop";
+  };
+  const flush = async () => {
+    if (sessions.length === 0) return true;
+    const outcome = await send(sessions, observations);
+    if (outcome === "stop") return false;
+    const settle = (sid) => {
+      const refused = refusals.get(sid);
+      if (refused === void 0) out.sent++;
+      else out.refused++;
+      settleUnsent(db, sid, marks.get(sid) ?? null, refused);
+    };
+    if (outcome === "refused" && sessions.length > 1) {
+      for (const s of sessions) {
+        const id = s.local_session_id;
+        if (await send([s], observations.filter((o) => o.session_id === id)) === "stop") return false;
+        if (complete.includes(id)) settle(id);
+      }
+    } else {
+      complete.forEach(settle);
+    }
+    sessions = [];
+    observations = [];
+    complete = [];
+    bytes = 0;
+    return true;
+  };
+  for (const sid of ids) {
+    if (deadlineAt - Date.now() < MIN_UPLOAD_MS) {
+      out.stopped = "out of time; the rest is sent next time";
+      return out;
+    }
+    marks.set(sid, getMemoryMeta(db, UNSENT_PREFIX + sid));
+    const dated = db.prepare("SELECT 1 FROM session_cost_days WHERE session_id = ? LIMIT 1").get(sid);
+    const transcript = opts.which === "all" && !dated ? find(sid) : null;
+    if (transcript && !opts.dryRun) await priceFrom(db, sid, transcript);
+    const session = buildCloudSession(db, sid);
+    const rows = buildCloudObservations(sid, db.prepare(
+      "SELECT * FROM observations WHERE session_id = ? ORDER BY created_at_epoch ASC LIMIT 10000"
+    ).all(sid));
+    if (rows.length === 0 && session.turns === void 0 && session.tokens_used === void 0 && !transcript) {
+      if (!opts.dryRun) settleUnsent(db, sid, marks.get(sid) ?? null);
+      continue;
+    }
+    out.found++;
+    if (session.estimated_cost !== void 0 || opts.dryRun && transcript) out.withCost++;
+    if (opts.dryRun) continue;
+    const sessionBytes = Buffer.byteLength(JSON.stringify(session));
+    const addSession = () => {
+      sessions.push(session);
+      bytes += sessionBytes;
+    };
+    if (bytes + sessionBytes > MAX_BATCH_BYTES && !await flush()) return out;
+    addSession();
+    for (const row of rows) {
+      const size = Buffer.byteLength(JSON.stringify(row));
+      if (bytes + size > MAX_BATCH_BYTES) {
+        if (!await flush()) return out;
+        addSession();
+      }
+      observations.push(row);
+      bytes += size;
+    }
+    complete.push(sid);
+    if ((sid === opts.first || sessions.length >= MAX_BATCH_SESSIONS) && !await flush()) return out;
+  }
+  if (!opts.dryRun) await flush();
+  return out;
+}
+
+// src/hooks/session-end.ts
+init_memory_db();
+init_rule_delivery();
+
+// src/session-archiver.ts
+import { existsSync as existsSync10, readFileSync as readFileSync6, writeFileSync as writeFileSync3, mkdirSync as mkdirSync7, renameSync } from "fs";
+import { resolve as resolve6, dirname as dirname9 } from "path";
+
+// src/session-state-generator.ts
+init_memory_db();
+function generateCurrentMd(db, sessionId) {
+  const session = db.prepare("SELECT * FROM sessions WHERE session_id = ?").get(sessionId);
+  if (!session) return "# Session State\n\nNo active session found.\n";
+  const observations = db.prepare(
+    "SELECT * FROM observations WHERE session_id = ? ORDER BY created_at_epoch ASC LIMIT 10000"
+  ).all(sessionId);
+  const summary = getLatestSummaryRow(db, sessionId);
+  const prompts = db.prepare(
+    "SELECT prompt_text FROM user_prompts WHERE session_id = ? ORDER BY prompt_number ASC LIMIT 1"
+  ).all(sessionId);
+  const date = (/* @__PURE__ */ new Date()).toISOString().split("T")[0];
+  const firstPrompt = prompts[0]?.prompt_text ?? "Unknown task";
+  const taskSummary = firstPrompt.slice(0, 100).replace(/\n/g, " ");
+  const lines = [];
+  lines.push(`# Session State - ${formatDate(date)}`);
+  lines.push("");
+  lines.push(`**Last Updated**: ${(/* @__PURE__ */ new Date()).toISOString().replace("T", " ").slice(0, 19)} (auto-generated from massu-memory)`);
+  lines.push(`**Status**: ${session.status === "active" ? "IN PROGRESS" : session.status.toUpperCase()} - ${taskSummary}`);
+  lines.push(`**Task**: ${taskSummary}`);
+  lines.push(`**Session ID**: ${sessionId}`);
+  lines.push(`**Branch**: ${session.git_branch ?? "unknown"}`);
+  lines.push("");
+  lines.push("---");
+  lines.push("");
+  const completedObs = observations.filter(
+    (o) => ["feature", "bugfix", "refactor", "file_change"].includes(o.type)
+  );
+  if (completedObs.length > 0 || summary) {
+    lines.push("## COMPLETED WORK");
+    lines.push("");
+    if (summary?.completed) {
+      lines.push(summary.completed);
+      lines.push("");
+    }
+    const filesCreated = observations.filter((o) => o.type === "file_change" && o.title.startsWith("Created")).map((o) => {
+      const files = safeParseJson(o.files_involved, []);
+      return files[0] ?? o.title.replace("Created/wrote: ", "");
+    });
+    if (filesCreated.length > 0) {
+      lines.push("### Files Created");
+      lines.push("");
+      lines.push("| File | Purpose |");
+      lines.push("|------|---------|");
+      for (const f of filesCreated) {
+        lines.push(`| \`${f}\` | |`);
+      }
+      lines.push("");
+    }
+    const filesModified = observations.filter((o) => o.type === "file_change" && o.title.startsWith("Edited")).map((o) => {
+      const files = safeParseJson(o.files_involved, []);
+      return files[0] ?? o.title.replace("Edited: ", "");
+    });
+    if (filesModified.length > 0) {
+      lines.push("### Files Modified");
+      lines.push("");
+      lines.push("| File | Change |");
+      lines.push("|------|--------|");
+      for (const f of [...new Set(filesModified)]) {
+        lines.push(`| \`${f}\` | |`);
+      }
+      lines.push("");
+    }
+  }
+  const decisions = observations.filter((o) => o.type === "decision");
+  if (decisions.length > 0) {
+    lines.push("### Key Decisions");
+    lines.push("");
+    for (const d of decisions) {
+      lines.push(`- ${d.title}`);
+    }
+    lines.push("");
+  }
+  const failures = observations.filter((o) => o.type === "failed_attempt");
+  if (failures.length > 0) {
+    lines.push("## FAILED ATTEMPTS (DO NOT RETRY)");
+    lines.push("");
+    for (const f of failures) {
+      lines.push(`- ${f.title}`);
+      if (f.detail) lines.push(`  ${f.detail.slice(0, 200)}`);
+    }
+    lines.push("");
+  }
+  const vrChecks = observations.filter((o) => o.type === "vr_check");
+  if (vrChecks.length > 0) {
+    lines.push("## VERIFICATION EVIDENCE");
+    lines.push("");
+    for (const v of vrChecks) {
+      lines.push(`- ${v.title}`);
+    }
+    lines.push("");
+  }
+  if (summary?.next_steps) {
+    lines.push("## PENDING");
+    lines.push("");
+    lines.push(summary.next_steps);
+    lines.push("");
+  }
+  if (session.plan_file) {
+    lines.push("## PLAN DOCUMENT");
+    lines.push("");
+    lines.push(`\`${session.plan_file}\``);
+    if (summary?.plan_progress) {
+      const progress = safeParseJson(summary.plan_progress, {});
+      const total = Object.keys(progress).length;
+      const complete = Object.values(progress).filter((v) => v === "complete").length;
+      if (total > 0) {
+        lines.push(`- Progress: ${complete}/${total} items complete`);
+      }
+    }
+    lines.push("");
+  }
+  return lines.join("\n");
+}
+function formatDate(dateStr) {
+  const months = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December"
+  ];
+  const [year, month, day] = dateStr.split("-").map(Number);
+  return `${months[month - 1]} ${day}, ${year}`;
+}
+function safeParseJson(json, fallback) {
+  try {
+    return JSON.parse(json);
+  } catch (_e) {
+    return fallback;
+  }
+}
+
+// src/session-archiver.ts
+init_config();
+function archiveAndRegenerate(db, sessionId) {
+  const resolved = getResolvedPaths();
+  const currentMdPath = resolved.sessionStatePath;
+  const archiveDir = resolved.sessionArchivePath;
+  let archived = false;
+  let archivePath;
+  if (existsSync10(currentMdPath)) {
+    const existingContent = readFileSync6(currentMdPath, "utf-8");
+    if (existingContent.trim().length > 10) {
+      const { date, slug } = extractArchiveInfo(existingContent);
+      archivePath = resolve6(archiveDir, `${date}-${slug}.md`);
+      if (!existsSync10(archiveDir)) {
+        mkdirSync7(archiveDir, { recursive: true });
+      }
+      try {
+        renameSync(currentMdPath, archivePath);
+        archived = true;
+      } catch (_e) {
+        writeFileSync3(archivePath, existingContent);
+        archived = true;
+      }
+    }
+  }
+  const newContent = generateCurrentMd(db, sessionId);
+  const dir = dirname9(currentMdPath);
+  if (!existsSync10(dir)) {
+    mkdirSync7(dir, { recursive: true });
+  }
+  writeFileSync3(currentMdPath, newContent, "utf-8");
+  return { archived, archivePath, newContent };
+}
+function extractArchiveInfo(content) {
+  const dateMatch = content.match(/# Session State - (\w+ \d+, \d+)/);
+  let date = (/* @__PURE__ */ new Date()).toISOString().split("T")[0];
+  if (dateMatch) {
+    const parsed = new Date(dateMatch[1]);
+    if (!isNaN(parsed.getTime())) {
+      date = parsed.toISOString().split("T")[0];
+    }
+  }
+  const isoMatch = content.match(/(\d{4}-\d{2}-\d{2})/);
+  if (isoMatch) {
+    date = isoMatch[1];
+  }
+  let slug = "session";
+  const taskMatch = content.match(/\*\*Task\*\*:\s*(.+)/);
+  if (taskMatch) {
+    slug = taskMatch[1].toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 50);
+  }
+  if (slug === "session") {
+    const statusMatch = content.match(/\*\*Status\*\*:\s*\w+\s*-\s*(.+)/);
+    if (statusMatch) {
+      slug = statusMatch[1].toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 50);
+    }
+  }
+  return { date, slug };
+}
+
+// src/team-rule-sync.ts
+import { existsSync as existsSync13, writeFileSync as writeFileSync6, unlinkSync as unlinkSync3, mkdirSync as mkdirSync9 } from "fs";
+import { homedir as homedir6 } from "os";
+import { join as join7, dirname as dirname11 } from "path";
+
+// src/security/promotion-apply-mac.ts
+import { createHmac as createHmac2, timingSafeEqual as timingSafeEqual2 } from "crypto";
+import { homedir as homedir5 } from "os";
+
+// src/memory-authorship.ts
+import { createHmac, randomBytes, timingSafeEqual } from "crypto";
+import { readFileSync as readFileSync7, writeFileSync as writeFileSync4, existsSync as existsSync11, mkdirSync as mkdirSync8, chmodSync as chmodSync3, statSync as statSync2 } from "fs";
+import { homedir as homedir4 } from "os";
+import { resolve as resolve7 } from "path";
+function renderKeyPath(home = homedir4()) {
+  return resolve7(home, ".massu", "render-key");
+}
+function readRenderKey(home = homedir4()) {
+  const p = renderKeyPath(home);
+  try {
+    if (!existsSync11(p)) return void 0;
+    const raw = readFileSync7(p);
+    if (raw.length !== 32) return void 0;
+    return raw;
+  } catch {
+    return void 0;
+  }
+}
+function ensureRenderKey(home = homedir4()) {
+  const existing = readRenderKey(home);
+  if (existing) return existing;
+  const p = renderKeyPath(home);
+  try {
+    const dir = resolve7(home, ".massu");
+    mkdirSync8(dir, { recursive: true, mode: 448 });
+    try {
+      chmodSync3(dir, 448);
+    } catch {
+    }
+    const key = randomBytes(32);
+    writeFileSync4(p, key, { mode: 384 });
+    try {
+      chmodSync3(p, 384);
+    } catch {
+    }
+    return key;
+  } catch {
+    return void 0;
+  }
+}
+
+// src/security/promotion-apply-mac.ts
+var DOMAIN = "massu.promotion-apply.v1";
+function canonical(f) {
+  return [DOMAIN, f.origin, f.org_id, f.prompt_hash, f.destination, f.draft_text].join("\n");
+}
+function deriveApplyKey(renderKey) {
+  return createHmac2("sha256", renderKey).update(DOMAIN, "utf8").digest();
+}
+function computePromotionApplyMac(fields, home = homedir5()) {
+  try {
+    const key = ensureRenderKey(home);
+    if (!key) return null;
+    return createHmac2("sha256", deriveApplyKey(key)).update(canonical(fields), "utf8").digest("hex");
+  } catch {
+    return null;
+  }
+}
+
+// src/team-rule-sync.ts
+init_config();
+
+// src/license.ts
+init_config();
+init_memory_db();
+import { createHash as createHash2 } from "crypto";
+
+// src/security/ed25519-envelope-verifier.ts
+import { createPublicKey, verify as cryptoVerify } from "crypto";
+var SPKI_ED25519_PREFIX = Buffer.from([
+  48,
+  42,
+  48,
+  5,
+  6,
+  3,
+  43,
+  101,
+  112,
+  3,
+  33,
+  0
+]);
+function verifyEd25519SignedEnvelope(key, payload) {
+  if (!key.knownFingerprints.has(key.fingerprintHex)) {
+    return {
+      kind: "error",
+      reason: `Bundled ${key.keyLabel} pubkey fingerprint ${key.fingerprintHex} is not in the trusted allowlist. Possible build-time tamper.`
+    };
+  }
+  const sig = payload._signature;
+  const alg = payload._signature_alg;
+  const payloadKeys = payload._signature_payload_keys;
+  const sigPubkey = payload._signature_pubkey_fingerprint;
+  if (typeof sig !== "string" || sig.length === 0) {
+    return { kind: "missing_signature" };
+  }
+  if (alg !== "ed25519") {
+    return { kind: "error", reason: `Unsupported signature algorithm: ${alg}` };
+  }
+  if (!Array.isArray(payloadKeys) || payloadKeys.length === 0) {
+    return { kind: "error", reason: "Missing _signature_payload_keys" };
+  }
+  if (typeof sigPubkey === "string" && sigPubkey !== key.fingerprintHex) {
+    return { kind: "unknown_pubkey", got: sigPubkey };
+  }
+  const canonicalObj = {};
+  for (const k of payloadKeys) {
+    if (typeof k !== "string") continue;
+    canonicalObj[k] = payload[k];
+  }
+  const canonical2 = JSON.stringify(canonicalObj, [...payloadKeys].sort());
+  try {
+    const der = Buffer.concat([SPKI_ED25519_PREFIX, Buffer.from(key.pubkeyBytes)]);
+    const pubkey = createPublicKey({ key: der, format: "der", type: "spki" });
+    const ok = cryptoVerify(
+      null,
+      Buffer.from(canonical2, "utf-8"),
+      pubkey,
+      Buffer.from(sig, "base64")
+    );
+    return ok ? { kind: "valid" } : { kind: "bad_signature" };
+  } catch (err) {
+    return {
+      kind: "error",
+      reason: `Signature verification threw: ${err instanceof Error ? err.message : String(err)}`
+    };
+  }
+}
+
+// src/security/license-pubkey.generated.ts
+var LICENSE_PUBKEY_ED25519 = new Uint8Array([254, 188, 221, 150, 111, 252, 154, 100, 253, 247, 113, 192, 144, 224, 127, 160, 202, 111, 75, 40, 35, 169, 108, 89, 252, 250, 255, 233, 250, 120, 47, 160]);
+var LICENSE_PUBKEY_FINGERPRINT_HEX = "18c0456789a70eeee28012719f04725f43f59e693f735227ff73f0475f2290e3";
+var KNOWN_LICENSE_PUBKEY_FINGERPRINTS = /* @__PURE__ */ new Set([
+  "18a63d64fdec9e5a368fc45feaa49bed6ced815967e582bc7b8af534f22a9475",
+  "18c0456789a70eeee28012719f04725f43f59e693f735227ff73f0475f2290e3"
+]);
+
+// src/security/license-response-verifier.ts
+function verifyLicenseResponse(payload) {
+  return verifyEd25519SignedEnvelope(
+    {
+      pubkeyBytes: LICENSE_PUBKEY_ED25519,
+      fingerprintHex: LICENSE_PUBKEY_FINGERPRINT_HEX,
+      knownFingerprints: KNOWN_LICENSE_PUBKEY_FINGERPRINTS,
+      keyLabel: "license"
+    },
+    payload
+  );
+}
+function isLicenseSignatureRequired() {
+  return process.env.MASSU_REQUIRE_SIGNED_LICENSE !== "false";
+}
+
+// src/license.ts
+var _warnedLicenseSig = false;
+function warnLicenseSigOnce(reason) {
+  if (_warnedLicenseSig) return;
+  _warnedLicenseSig = true;
+  process.stderr.write(
+    `[massu] WARNING: license-validate response is unsigned or signature invalid (${reason}). Acceptance permitted under transition mode. Operator: provision Supabase Edge Function LICENSE_RESPONSE_SIGNING_PRIVATE_KEY_B64 then set MASSU_REQUIRE_SIGNED_LICENSE=true to enforce strict mode.
+`
+  );
+}
+var TIER_LEVELS = {
+  free: 0,
+  pro: 1,
+  team: 2,
+  enterprise: 3
+};
+function tierLevel(tier) {
+  return TIER_LEVELS[tier] ?? 0;
+}
+var PLAN_TO_TIER_MAP = {
+  free: "free",
+  cloud_pro: "pro",
+  cloud_team: "team",
+  cloud_enterprise: "enterprise"
+};
+var IN_MEMORY_CACHE_TTL_MS = 15 * 60 * 1e3;
+var GRACE_PERIOD_MS = 7 * 24 * 60 * 60 * 1e3;
+function readTrustedCache(cached) {
+  if (!cached.signed_payload_json) {
+    if (isLicenseSignatureRequired()) return null;
+    warnLicenseSigOnce("cache_unsigned_transition");
+    return {
+      tier: cached.tier,
+      validUntil: cached.valid_until,
+      features: JSON.parse(cached.features || "[]")
+    };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(cached.signed_payload_json);
+  } catch {
+    return null;
+  }
+  const result = verifyLicenseResponse(parsed);
+  if (result.kind !== "valid") return null;
+  const verifiedPlan = typeof parsed.plan === "string" ? parsed.plan : null;
+  const verifiedTierField = typeof parsed.tier === "string" ? parsed.tier : null;
+  const tier = verifiedPlan ? PLAN_TO_TIER_MAP[verifiedPlan] ?? "free" : verifiedTierField ?? "free";
+  const validUntil = typeof parsed.validUntil === "string" ? parsed.validUntil : "";
+  const features = Array.isArray(parsed.features) ? parsed.features : [];
+  const orgId = typeof parsed.orgId === "string" && parsed.orgId.length > 0 ? parsed.orgId : void 0;
+  return { tier, validUntil, features, orgId };
+}
+function getCachedTierReadOnly(memDb) {
+  const config = getConfig();
+  const apiKey = config.cloud?.apiKey;
+  if (!apiKey) return "free";
+  const ownsDb = !memDb;
+  const db = memDb ?? getMemoryDb();
+  try {
+    const keyHash = createHash2("sha256").update(apiKey).digest("hex");
+    const cached = db.prepare(
+      "SELECT tier, valid_until, last_validated, features, signed_payload_json FROM license_cache WHERE api_key_hash = ?"
+    ).get(keyHash);
+    if (!cached) return "free";
+    const trusted = readTrustedCache(cached);
+    if (!trusted) return "free";
+    const lastValidated = new Date(cached.last_validated);
+    const sevenDaysAgo = new Date(Date.now() - GRACE_PERIOD_MS);
+    if (!(lastValidated > sevenDaysAgo)) return "free";
+    return trusted.tier;
+  } catch {
+    return "free";
+  } finally {
+    if (ownsDb) {
+      try {
+        db.close();
+      } catch {
+      }
+    }
+  }
+}
+function getCachedOrgId(memDb) {
+  const config = getConfig();
+  const apiKey = config.cloud?.apiKey;
+  if (!apiKey) return null;
+  const ownsDb = !memDb;
+  const db = memDb ?? getMemoryDb();
+  try {
+    const keyHash = createHash2("sha256").update(apiKey).digest("hex");
+    const cached = db.prepare(
+      "SELECT tier, valid_until, last_validated, features, signed_payload_json FROM license_cache WHERE api_key_hash = ?"
+    ).get(keyHash);
+    if (!cached) return null;
+    const trusted = readTrustedCache(cached);
+    if (!trusted) return null;
+    const lastValidated = new Date(cached.last_validated);
+    const sevenDaysAgo = new Date(Date.now() - GRACE_PERIOD_MS);
+    if (!(lastValidated > sevenDaysAgo)) return null;
+    return trusted.orgId ?? null;
+  } catch {
+    return null;
+  } finally {
+    if (ownsDb) {
+      try {
+        db.close();
+      } catch {
+      }
+    }
+  }
+}
+
+// src/auto-learning-entitlement.ts
+var AUTO_LEARNING_MIN_TIER = "pro";
+function entitledForAutoLearning(tier) {
+  return tierLevel(tier) >= tierLevel(AUTO_LEARNING_MIN_TIER);
+}
+var TEAM_SHARED_PROMOTION_MIN_TIER = "team";
+function entitledForTeamSharedPromotion(tier) {
+  return tierLevel(tier) >= tierLevel(TEAM_SHARED_PROMOTION_MIN_TIER);
+}
+var CROSS_REPO_SURFACING_MIN_TIER = "free";
+function entitledForCrossRepoSurfacing(tier) {
+  return tierLevel(tier) >= tierLevel(CROSS_REPO_SURFACING_MIN_TIER);
+}
+
+// src/security/promotion-pubkey.generated.ts
+var PROMOTION_PUBKEY_ED25519 = new Uint8Array([107, 161, 33, 17, 189, 44, 193, 128, 252, 155, 188, 236, 100, 163, 23, 146, 219, 155, 216, 139, 134, 72, 211, 182, 151, 122, 209, 151, 135, 65, 167, 26]);
+var PROMOTION_PUBKEY_FINGERPRINT_HEX = "b14e2a73e23c02891e976ec161d339da6c930266c0202828d3187a3bd6e5d83f";
+var KNOWN_PROMOTION_PUBKEY_FINGERPRINTS = /* @__PURE__ */ new Set([
+  "b14e2a73e23c02891e976ec161d339da6c930266c0202828d3187a3bd6e5d83f"
+]);
+
+// src/security/promotion-envelope-verifier.ts
+function verifyPromotionEnvelope(payload) {
+  return verifyEd25519SignedEnvelope(
+    {
+      pubkeyBytes: PROMOTION_PUBKEY_ED25519,
+      fingerprintHex: PROMOTION_PUBKEY_FINGERPRINT_HEX,
+      knownFingerprints: KNOWN_PROMOTION_PUBKEY_FINGERPRINTS,
+      keyLabel: "promotion"
+    },
+    payload
+  );
+}
+
+// src/lib/safe-write.ts
+import {
+  writeFileSync as writeFileSync5,
+  renameSync as renameSync2,
+  openSync as openSync2,
+  fsyncSync as fsyncSync2,
+  closeSync as closeSync2,
+  existsSync as existsSync12,
+  realpathSync,
+  unlinkSync as unlinkSync2,
+  accessSync as accessSync2,
+  statSync as statSync3,
+  chmodSync as chmodSync4,
+  constants
+} from "fs";
+import { dirname as dirname10, resolve as resolve8, relative as relative2, isAbsolute as isAbsolute2, basename as basename4, sep } from "path";
+var PathEscapeError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "PathEscapeError";
+  }
+};
+var RESERVED_DEVICE_NAMES = /* @__PURE__ */ new Set([
+  "con",
+  "prn",
+  "aux",
+  "nul",
+  "com1",
+  "com2",
+  "com3",
+  "com4",
+  "com5",
+  "com6",
+  "com7",
+  "com8",
+  "com9",
+  "lpt1",
+  "lpt2",
+  "lpt3",
+  "lpt4",
+  "lpt5",
+  "lpt6",
+  "lpt7",
+  "lpt8",
+  "lpt9"
+]);
+function assertContainedIn(rootDir, candidate, opts = {}) {
+  if (candidate.includes("\0")) {
+    throw new PathEscapeError("path contains a NUL byte");
+  }
+  const root = resolve8(rootDir);
+  const abs = resolve8(root, candidate);
+  if (!opts.allowNested) {
+    const rel = relative2(root, abs);
+    if (rel.includes(sep)) {
+      throw new PathEscapeError(`path must be a plain basename inside ${root}: ${candidate}`);
+    }
+  }
+  const base = basename4(abs);
+  const stem = base.replace(/\.[^.]*$/, "").toLowerCase();
+  if (RESERVED_DEVICE_NAMES.has(stem)) {
+    throw new PathEscapeError(`reserved device name: ${base}`);
+  }
+  if (!isContainedIn(root, abs)) {
+    throw new PathEscapeError(`path escapes ${root}: ${candidate}`);
+  }
+  return abs;
+}
+function isSameRealPath(a, b) {
+  try {
+    return realpathSync(a) === realpathSync(b);
+  } catch {
+    return false;
+  }
+}
+function isContainedIn(rootDir, candidate, opts = {}) {
+  if (candidate.includes("\0")) return false;
+  const root = resolve8(rootDir);
+  const abs = resolve8(root, candidate);
+  const rel = relative2(root, abs);
+  if (rel === "" && !opts.allowRoot) return false;
+  if (rel.startsWith("..") || isAbsolute2(rel)) return false;
+  let probe = abs;
+  while (!existsSync12(probe) && probe.length > 1) {
+    const parent = dirname10(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  let realRoot;
+  let realProbe;
+  try {
+    realRoot = realpathSync(root);
+    realProbe = realpathSync(probe);
+  } catch {
+    return true;
+  }
+  const realRel = relative2(realRoot, realProbe);
+  if (realRel === "") return true;
+  return !realRel.startsWith("..") && !isAbsolute2(realRel);
+}
+function atomicWriteFileSync(destPath, contents) {
+  const dir = dirname10(destPath);
+  const tmp = resolve8(dir, `.${basename4(destPath)}.massu-tmp-${process.pid}`);
+  let destMode;
+  if (existsSync12(destPath)) {
+    accessSync2(destPath, constants.W_OK);
+    destMode = statSync3(destPath).mode & 511;
+  }
+  let fd;
+  try {
+    writeFileSync5(tmp, contents, "utf-8");
+    if (destMode !== void 0) chmodSync4(tmp, destMode);
+    fd = openSync2(tmp, "r+");
+    fsyncSync2(fd);
+    closeSync2(fd);
+    fd = void 0;
+    renameSync2(tmp, destPath);
+  } catch (err) {
+    if (fd !== void 0) {
+      try {
+        closeSync2(fd);
+      } catch {
+      }
+    }
+    try {
+      if (existsSync12(tmp)) unlinkSync2(tmp);
+    } catch {
+    }
+    throw err;
+  }
+}
+var SLUG_ALLOWED = /^[a-z0-9_]+$/;
+function deriveSlug(input) {
+  const cleaned = input.toLowerCase().replace(/[^a-z0-9\s]+/g, " ").replace(/\s+/g, "_").replace(/^_+|_+$/g, "");
+  return cleaned.slice(0, 60) || "rule_candidate";
+}
+
+// src/rule-candidate-applier.ts
+init_corrections_md();
+
+// src/memory-index-region.ts
+init_fileLock();
+
+// src/rule-candidate-applier.ts
+init_config();
+init_memory_path();
+
+// src/audit-trail.ts
+init_config();
+
+// src/rule-candidate-applier.ts
+init_memory_db();
+
+// src/memory-origin.ts
+var LOCAL_ORIGIN = "local";
+function isLocalOrigin(o) {
+  return o === LOCAL_ORIGIN;
+}
+
+// src/rule-candidate-funnel.ts
+init_memory_db();
+
+// src/rule-candidate-applier.ts
+init_rule_candidate_store();
+
+// src/rule-candidate-hardened.ts
+var TEAM_HARDENED_SHAREABLE_DESTINATIONS = [
+  "pattern-scanner",
+  "custom-destination"
+];
+function isHardenedShareableDestination(destination) {
+  return TEAM_HARDENED_SHAREABLE_DESTINATIONS.includes(destination);
+}
+
+// src/rule-candidate-applier.ts
+var TEAM_SHAREABLE_DESTINATIONS = [
+  "corrections-md",
+  "claude-md-cr"
+];
+function isTeamShareableDestination(destination) {
+  return TEAM_SHAREABLE_DESTINATIONS.includes(destination);
+}
+
+// src/team-knowledge.ts
+init_config();
+function shareObservation(db, developerId, project, observationType, summary, opts) {
+  const result = db.prepare(`
+    INSERT INTO shared_observations
+    (original_id, developer_id, project, observation_type, summary, file_path, module, severity, is_shared, shared_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, TRUE, datetime('now'))
+  `).run(
+    opts?.originalId ?? null,
+    developerId,
+    project,
+    observationType,
+    summary,
+    opts?.filePath ?? null,
+    opts?.module ?? null,
+    opts?.severity ?? 3
+  );
+  return Number(result.lastInsertRowid);
+}
+
+// src/team-rule-sync.ts
+init_memory_db();
+var CURSOR_KEY = "team_promotions_cursor";
+var DEFAULT_TIMEOUT_MS = 2e3;
+var PROMPT_HASH_RE = /^[0-9a-f]{16}$/;
+var ZERO = {
+  pulled: 0,
+  materialized: 0,
+  skipped: 0,
+  dropped_unverified: 0,
+  dropped_nonshareable: 0,
+  revoked_handled: 0
+};
+async function pullTeamPromotions(db, opts = {}) {
+  const config = getConfig();
+  const cloud = config.cloud;
+  const projectRoot = opts.projectRoot ?? getProjectRoot();
+  const tier = opts.tier ?? getCachedTierReadOnly(db);
+  if (!entitledForTeamSharedPromotion(tier)) return { ...ZERO };
+  const endpoint = opts.endpoint ?? cloud?.endpoint;
+  const apiKey = opts.apiKey ?? cloud?.apiKey;
+  if (!endpoint || !apiKey) return { ...ZERO };
+  const ownOrgId = opts.orgId !== void 0 ? opts.orgId : getCachedOrgId(db);
+  const since = parseCursor(getMemoryMeta(db, CURSOR_KEY));
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const timeoutMs = opts.timeoutMs ?? cloud?.requestTimeoutMs ?? DEFAULT_TIMEOUT_MS;
+  let envelope;
+  try {
+    const res = await fetchImpl(`${endpoint}/promoted-rules?since=${since}`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    if (!res.ok) return failSync(db, `http_${res.status}`);
+    envelope = await res.json();
+  } catch (err) {
+    const reason = err instanceof Error && err.name === "TimeoutError" ? "timeout" : "network";
+    return failSync(db, reason);
+  }
+  const verdict = verifyPromotionEnvelope(envelope);
+  if (verdict.kind !== "valid") {
+    const result2 = { ...ZERO, dropped_unverified: countUntrusted(envelope) };
+    emitDropTelemetry(db, "team_promotion_envelope_dropped", { reason: verdict.kind });
+    return result2;
+  }
+  const signedKeys = Array.isArray(envelope._signature_payload_keys) ? envelope._signature_payload_keys : [];
+  if (!signedKeys.includes("orgId") || !signedKeys.includes("promotions_json")) {
+    const result2 = { ...ZERO, dropped_unverified: countUntrusted(envelope) };
+    emitDropTelemetry(db, "team_promotion_unsigned_field", {
+      orgId_signed: signedKeys.includes("orgId"),
+      promotions_json_signed: signedKeys.includes("promotions_json")
+    });
+    return result2;
+  }
+  const signedOrgId = typeof envelope.orgId === "string" ? envelope.orgId : null;
+  if (!signedOrgId || !ownOrgId || signedOrgId !== ownOrgId) {
+    const result2 = { ...ZERO, dropped_unverified: countUntrusted(envelope) };
+    emitDropTelemetry(db, "team_promotion_org_mismatch", {
+      signed_org_present: !!signedOrgId,
+      own_org_present: !!ownOrgId
+    });
+    return result2;
+  }
+  const promotions = parsePromotions(envelope.promotions_json);
+  const result = { ...ZERO };
+  let maxSeq = since;
+  for (const p of promotions) {
+    if (!isValidWirePromotion(p)) continue;
+    result.pulled += 1;
+    if (typeof p.seq === "number" && p.seq > maxSeq) maxSeq = p.seq;
+    const hardenedMaterialize = isHardenedShareableDestination(p.destination) && p.hardened === true;
+    if (!isTeamShareableDestination(p.destination) && !hardenedMaterialize) {
+      result.dropped_nonshareable += 1;
+      continue;
+    }
+    const candidatePath = sidecarPath(projectRoot, p.prompt_hash);
+    if (p.revoked_at) {
+      handleRevocation(db, projectRoot, candidatePath, p.prompt_hash);
+      result.revoked_handled += 1;
+      continue;
+    }
+    if (existsSync13(candidatePath) || alreadyApplied(db, p.prompt_hash)) {
+      result.skipped += 1;
+      continue;
+    }
+    materializeCandidate(db, projectRoot, candidatePath, p, signedOrgId, opts.home ?? homedir6());
+    result.materialized += 1;
+  }
+  const serverCursor = typeof envelope.cursor === "number" ? envelope.cursor : 0;
+  const nextCursor = Math.max(since, maxSeq, serverCursor);
+  if (nextCursor > since) setMemoryMeta(db, CURSOR_KEY, String(nextCursor));
+  return result;
+}
+function parseCursor(raw) {
+  if (raw === null) return 0;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 0 ? n : 0;
+}
+function parsePromotions(json) {
+  if (typeof json !== "string") return [];
+  try {
+    const v = JSON.parse(json);
+    return Array.isArray(v) ? v : [];
+  } catch {
+    return [];
+  }
+}
+function countUntrusted(envelope) {
+  const arr = parsePromotions(envelope.promotions_json);
+  return arr.length > 0 ? arr.length : 1;
+}
+function isValidWirePromotion(p) {
+  if (!p || typeof p !== "object") return false;
+  const r2 = p;
+  return typeof r2.prompt_hash === "string" && PROMPT_HASH_RE.test(r2.prompt_hash) && typeof r2.destination === "string" && typeof r2.draft_text === "string" && typeof r2.promoted_by === "string" && typeof r2.promoted_at === "string";
+}
+function sidecarPath(projectRoot, promptHash) {
+  return join7(projectRoot, ".massu", "rule-candidates", `${promptHash}.json`);
+}
+function alreadyApplied(db, promptHash) {
+  try {
+    const row = db.prepare(
+      `SELECT 1 FROM audit_log WHERE event_type = 'rule_promoted'
+           AND json_extract(metadata, '$.prompt_hash') = ? LIMIT 1`
+    ).get(promptHash);
+    return !!row;
+  } catch {
+    return false;
+  }
+}
+function handleRevocation(db, projectRoot, candidatePath, promptHash) {
+  if (existsSync13(candidatePath)) {
+    try {
+      unlinkSync3(candidatePath);
+    } catch {
+    }
+    return;
+  }
+  if (alreadyApplied(db, promptHash)) {
+    process.stderr.write(
+      `[massu] team rule ${promptHash} was revoked by your org \u2014 consider reverting it.
+`
+    );
+  }
+}
+function materializeCandidate(db, projectRoot, candidatePath, p, orgId, home) {
+  const promptText = p.draft_text.replace(/\n+/g, " ").slice(0, 200) || `team rule ${p.prompt_hash}`;
+  const applyMac = computePromotionApplyMac(
+    { origin: "team", org_id: orgId, prompt_hash: p.prompt_hash, destination: p.destination, draft_text: p.draft_text },
+    home
+  );
+  const sidecar = {
+    // Standard RuleCandidatePayload fields (so `/massu-rule approve` → readCandidate
+    // → validateCandidatePayload passes), synthesized from the promotion.
+    prompt: promptText,
+    prompt_hash: p.prompt_hash,
+    score: clampScore(p.score),
+    signals: sanitizeSignals(p.signals),
+    prior_turn_files: [],
+    timestamp: p.promoted_at,
+    session_id: `team:${p.promoted_by}`,
+    // Provenance (PB-004): the applier's team-origin gate keys on this. PA3-005:
+    // a hardened materialization sets `hardened: true` so the applier's hardened
+    // apply-gate (PA3-004) engages. `review_attestation` is intentionally NOT
+    // copied from the publisher here — the RECEIVER's `/massu-rule review` records
+    // ITS OWN two-operator + render-only ack into provenance.review_attestation
+    // before apply; until then the gate refuses (hardened-PENDING).
+    provenance: {
+      origin: "team",
+      org_id: orgId,
+      promoted_by: p.promoted_by,
+      promoted_at: p.promoted_at,
+      signature_verified: true,
+      ...applyMac ? { apply_mac: applyMac } : {},
+      ...p.hardened === true ? { hardened: true } : {}
+    },
+    // Extra fields the `/massu-rule approve` flow reads to drive the apply (the
+    // publisher already decided destination + body). validateCandidatePayload
+    // ignores unknown keys. `publisher_review_attestation` is retained for the
+    // receiver's review UI (display only — never the apply-gate authority).
+    destination: p.destination,
+    draft_text: p.draft_text,
+    ...p.review_attestation !== void 0 ? { publisher_review_attestation: p.review_attestation } : {}
+  };
+  const dir = dirname11(candidatePath);
+  if (!existsSync13(dir)) mkdirSync9(dir, { recursive: true });
+  writeFileSync6(candidatePath, JSON.stringify(sidecar, null, 2), "utf-8");
+  try {
+    shareObservation(db, p.promoted_by, getProjectName(), "rule_promotion", promptText, {
+      filePath: void 0,
+      module: p.destination
+    });
+  } catch {
+  }
+}
+function clampScore(score) {
+  if (typeof score !== "number" || !Number.isFinite(score)) return 0;
+  return Math.max(-200, Math.min(200, score));
+}
+function sanitizeSignals(signals) {
+  if (!Array.isArray(signals)) return [];
+  const out = [];
+  for (const s of signals) {
+    if (!s || typeof s !== "object") continue;
+    const sig = s;
+    out.push({
+      name: typeof sig.name === "string" ? sig.name : "unknown",
+      baseWeight: typeof sig.baseWeight === "number" ? sig.baseWeight : 0,
+      applied: typeof sig.applied === "number" ? sig.applied : 0,
+      ...typeof sig.evidence === "string" ? { evidence: sig.evidence } : {}
+    });
+  }
+  return out;
+}
+function getProjectName() {
+  try {
+    return getConfig().project?.name ?? "massu";
+  } catch {
+    return "massu";
+  }
+}
+function emitDropTelemetry(db, eventType, data) {
+  recordTelemetry(db, eventType, data);
+  process.stderr.write(
+    `[massu] team-shared promotion pull: dropped envelope (${eventType}). A signed/org-matched response is required \u2014 see massu.ai for details.
+`
+  );
+}
+function failSync(db, reason) {
+  recordTelemetry(db, "team_promotion_sync_failed", { reason });
+  process.stderr.write(
+    `[massu] team-shared promotion pull FAILED (${reason}). This is NOT "nothing to sync" \u2014 the cloud was unreachable or rejected the request; promotions were NOT refreshed this run.
+`
+  );
+  return { ...ZERO, sync_error: reason };
+}
+
+// src/shared-memory-sync.ts
+init_config();
+import { homedir as homedir10 } from "os";
+
+// src/memory-repo-identity.ts
+init_config();
+init_memory_db();
+import { randomUUID as randomUUID3 } from "crypto";
+var REPO_ID_META_KEY = "repo_id";
+var SHARED_PIN_META_PREFIX = "shared_pin:";
+var UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+function getRepoId(db) {
+  const v = getMemoryMeta(db, REPO_ID_META_KEY);
+  return v && UUID_RE.test(v) ? v : null;
+}
+function mintRepoId(db) {
+  const existing = getRepoId(db);
+  if (existing) return existing;
+  const id = randomUUID3();
+  setMemoryMeta(db, REPO_ID_META_KEY, id);
+  return id;
+}
+function deriveRepoLabel(projectName) {
+  if (!projectName || !projectName.trim()) return "repo";
+  const slug = deriveSlug(projectName);
+  return slug && SLUG_ALLOWED.test(slug) ? slug : "repo";
+}
+function getRepoLabel() {
+  return deriveRepoLabel(getConfig().project.name);
+}
+function getSharedPin(db, originRepoId) {
+  return getMemoryMeta(db, SHARED_PIN_META_PREFIX + originRepoId);
+}
+function tofuPinSharedFingerprint(db, originRepoId, fingerprint) {
+  const existing = getSharedPin(db, originRepoId);
+  if (existing) return existing;
+  setMemoryMeta(db, SHARED_PIN_META_PREFIX + originRepoId, fingerprint);
+  return fingerprint;
+}
+
+// src/memory-repos-registry.ts
+import {
+  chmodSync as chmodSync5,
+  existsSync as existsSync14,
+  mkdirSync as mkdirSync10,
+  readFileSync as readFileSync9,
+  writeFileSync as writeFileSync7
+} from "fs";
+import { homedir as homedir7 } from "os";
+import { dirname as dirname12, join as join8 } from "path";
+var REPOS_REGISTRY_VERSION = 1;
+function reposRegistryPath(home = homedir7()) {
+  return join8(home, ".massu", "repos.json");
+}
+function emptyRegistry() {
+  return { version: REPOS_REGISTRY_VERSION, repos: [] };
+}
+function readReposRegistry(home = homedir7()) {
+  const p = reposRegistryPath(home);
+  if (!existsSync14(p)) return emptyRegistry();
+  try {
+    const parsed = JSON.parse(readFileSync9(p, "utf-8"));
+    if (!parsed || typeof parsed !== "object") return emptyRegistry();
+    const r2 = parsed;
+    if (!Array.isArray(r2.repos)) return emptyRegistry();
+    const repos = r2.repos.filter(
+      (e) => !!e && typeof e === "object" && typeof e.repo_id === "string" && typeof e.label === "string"
+    );
+    return { version: typeof r2.version === "number" ? r2.version : REPOS_REGISTRY_VERSION, repos };
+  } catch {
+    return emptyRegistry();
+  }
+}
+function findRepoByLabel(home, label) {
+  return readReposRegistry(home).repos.find((e) => e.label === label) ?? null;
+}
+function upsertRepoRegistration(entry, home = homedir7()) {
+  const registry = readReposRegistry(home);
+  const next = registry.repos.filter((e) => e.repo_id !== entry.repo_id);
+  next.push(entry);
+  const out = { version: REPOS_REGISTRY_VERSION, repos: next };
+  const p = reposRegistryPath(home);
+  mkdirSync10(dirname12(p), { recursive: true, mode: 448 });
+  writeFileSync7(p, JSON.stringify(out, null, 2), { mode: 384 });
+  chmodSync5(p, 384);
+}
+
+// src/security/local-share-verifier.ts
+import { homedir as homedir9 } from "os";
+
+// src/security/local-share-signer.ts
+import {
+  chmodSync as chmodSync6,
+  existsSync as existsSync15,
+  mkdirSync as mkdirSync11,
+  readFileSync as readFileSync10,
+  writeFileSync as writeFileSync8
+} from "fs";
+import { homedir as homedir8 } from "os";
+import { join as join9 } from "path";
+import {
+  createHash as createHash4,
+  createPrivateKey,
+  createPublicKey as createPublicKey2,
+  generateKeyPairSync,
+  sign as cryptoSign
+} from "crypto";
+
+// src/shared-memory-envelope.ts
+import { createHash as createHash3 } from "crypto";
+var SHARED_MEMORY_KIND = "massu.shared-memory.v1";
+var SHARED_MEMORY_SIGNATURE_PAYLOAD_KEYS = [
+  "issued_at",
+  "kind",
+  "origin_repo_id",
+  "origin_repo_label",
+  "records_json",
+  "revokes_json",
+  "seq"
+];
+function canonicalizeSharedMemoryEnvelope(body) {
+  const keys = SHARED_MEMORY_SIGNATURE_PAYLOAD_KEYS;
+  const canonicalObj = {};
+  for (const k of keys) {
+    canonicalObj[k] = body[k];
+  }
+  return JSON.stringify(canonicalObj, [...keys].sort());
+}
+function hashSharedMemoryRecord(record) {
+  const canonical2 = JSON.stringify({
+    created_at_epoch: record.created_at_epoch,
+    detail: record.detail,
+    importance: record.importance,
+    superseded_by_hash: record.superseded_by_hash,
+    title: record.title,
+    type: record.type
+  });
+  return createHash3("sha256").update(canonical2, "utf-8").digest("hex");
+}
+
+// src/security/local-share-signer.ts
+function localShareKeyDir(home = homedir8()) {
+  return join9(home, ".massu", "keys");
+}
+function localSharePrivKeyPath(home = homedir8()) {
+  return join9(localShareKeyDir(home), "local-share.key");
+}
+function localSharePubKeyPath(home = homedir8()) {
+  return join9(localShareKeyDir(home), "local-share.pub");
+}
+var SPKI_ED25519_PREFIX_LEN = 12;
+function ensureLocalShareKeypair(home = homedir8()) {
+  const privPath = localSharePrivKeyPath(home);
+  if (existsSync15(privPath)) return;
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const privPem = privateKey.export({ format: "pem", type: "pkcs8" });
+  const pubPem = publicKey.export({ format: "pem", type: "spki" });
+  mkdirSync11(localShareKeyDir(home), { recursive: true, mode: 448 });
+  writeFileSync8(privPath, privPem, { mode: 384 });
+  chmodSync6(privPath, 384);
+  writeFileSync8(localSharePubKeyPath(home), pubPem, { mode: 420 });
+}
+function readLocalSharePublicKeyRaw(home = homedir8()) {
+  const pubPem = readFileSync10(localSharePubKeyPath(home), "utf-8");
+  const der = createPublicKey2(pubPem).export({ format: "der", type: "spki" });
+  return Uint8Array.from(der.subarray(SPKI_ED25519_PREFIX_LEN));
+}
+function localSharePubkeyFingerprint(home = homedir8()) {
+  return createHash4("sha256").update(Buffer.from(readLocalSharePublicKeyRaw(home))).digest("hex");
+}
+function signSharedMemoryEnvelope(body, home = homedir8()) {
+  ensureLocalShareKeypair(home);
+  const privPem = readFileSync10(localSharePrivKeyPath(home), "utf-8");
+  const privKey = createPrivateKey(privPem);
+  const canonical2 = canonicalizeSharedMemoryEnvelope(body);
+  const signature = cryptoSign(null, Buffer.from(canonical2, "utf-8"), privKey).toString("base64");
+  return {
+    ...body,
+    _signature: signature,
+    _signature_alg: "ed25519",
+    _signature_payload_keys: SHARED_MEMORY_SIGNATURE_PAYLOAD_KEYS,
+    _signature_pubkey_fingerprint: localSharePubkeyFingerprint(home)
+  };
+}
+
+// src/security/local-share-verifier.ts
+function verifyLocalShareEnvelope(envelope, pinnedFingerprint, home = homedir9()) {
+  let key;
+  try {
+    const pubkeyBytes = readLocalSharePublicKeyRaw(home);
+    key = {
+      pubkeyBytes,
+      // The fingerprint of the key we are ABOUT to verify with (the on-disk key).
+      fingerprintHex: localSharePubkeyFingerprint(home),
+      // The trusted set comes from the PIN — a different artifact than the key.
+      // If the on-disk key was swapped, fingerprintHex ∉ this set → the core's
+      // self-check fails → hard drop. This Set is deliberately NOT built from
+      // `fingerprintHex`/`pubkeyBytes` (that would be vacuous — defect D4).
+      knownFingerprints: /* @__PURE__ */ new Set([pinnedFingerprint]),
+      keyLabel: "local-share"
+    };
+  } catch (err) {
+    return {
+      kind: "error",
+      reason: `local-share pubkey unavailable: ${err instanceof Error ? err.message : String(err)}`
+    };
+  }
+  return verifyEd25519SignedEnvelope(key, envelope);
+}
+
+// src/shared-memory-sync.ts
+init_memory_db();
+
+// src/shared-memory-audit.ts
+function latestSessionId(db) {
+  try {
+    const row = db.prepare(`SELECT session_id FROM sessions ORDER BY started_at_epoch DESC LIMIT 1`).get();
+    return row?.session_id ?? null;
+  } catch {
+    return null;
+  }
+}
+function writeSharedAudit(db, eventType, evidence, metadata, actor = "hook") {
+  const sessionId = latestSessionId(db);
+  if (!sessionId) return;
+  try {
+    db.prepare(
+      `INSERT INTO audit_log (session_id, event_type, actor, evidence, metadata)
+       VALUES (?, ?, ?, ?, ?)`
+    ).run(sessionId, eventType, actor, evidence, JSON.stringify(metadata));
+  } catch {
+  }
+}
+
+// src/shared-memory-sync.ts
+var REPO_ID_RE = /^[0-9a-f-]{36}$/;
+var SHARED_CURSOR_PREFIX = "shared_cursor:";
+var ZERO_IMPORT = { imported: 0, dropped: 0, revoked: 0, skipped: 0 };
+async function importSharedMemories(db, transport, opts = {}) {
+  const home = opts.home ?? homedir10();
+  const nowEpoch = opts.nowEpoch ?? Math.floor(Date.now() / 1e3);
+  const config = getConfig();
+  const tier = opts.tier ?? getCachedTierReadOnly(db);
+  if (!entitledForCrossRepoSurfacing(tier)) return { ...ZERO_IMPORT };
+  const subscribe = opts.subscribe ?? config.memory?.share?.subscribe ?? [];
+  if (!Array.isArray(subscribe) || subscribe.length === 0) return { ...ZERO_IMPORT };
+  const ownRepoId = getRepoId(db);
+  const result = { ...ZERO_IMPORT };
+  for (const subscribedLabel of subscribe) {
+    const entry = findRepoByLabel(home, subscribedLabel);
+    if (!entry || !REPO_ID_RE.test(entry.repo_id)) continue;
+    const originRepoId = entry.repo_id;
+    if (ownRepoId && originRepoId === ownRepoId) continue;
+    const pinned = getSharedPin(db, originRepoId) ?? tofuPinSharedFingerprint(db, originRepoId, entry.pubkey_fingerprint);
+    const cursorKey2 = SHARED_CURSOR_PREFIX + originRepoId;
+    const since = parseCursor2(getMemoryMeta(db, cursorKey2));
+    let envelopes;
+    try {
+      envelopes = await transport.fetchSince(originRepoId, since);
+    } catch {
+      continue;
+    }
+    let maxSeq = since;
+    const advancePast = (env) => {
+      if (typeof env.seq === "number" && env.seq > maxSeq) maxSeq = env.seq;
+    };
+    for (const env of envelopes) {
+      const verdict = verifyLocalShareEnvelope(env, pinned, home);
+      if (verdict.kind !== "valid") {
+        result.dropped += 1;
+        drop(db, "bad_signature", { kind: verdict.kind, origin: originRepoId });
+        if (verdict.kind === "bad_signature") advancePast(env);
+        continue;
+      }
+      if (!hasSignedLoadBearingKeys(env)) {
+        result.dropped += 1;
+        drop(db, "unsigned_field", { origin: originRepoId });
+        advancePast(env);
+        continue;
+      }
+      if (env.origin_repo_id !== originRepoId) {
+        result.dropped += 1;
+        drop(db, "origin_mismatch", { expected: originRepoId, got: env.origin_repo_id });
+        advancePast(env);
+        continue;
+      }
+      if (ownRepoId && env.origin_repo_id === ownRepoId) {
+        result.dropped += 1;
+        advancePast(env);
+        continue;
+      }
+      advancePast(env);
+      for (const revokedHash of parseStringArray(env.revokes_json)) {
+        if (applyRevocation(db, revokedHash, nowEpoch)) result.revoked += 1;
+      }
+      const originLabel = deriveRepoLabel(entry.label);
+      for (const rec of parseRecords(env.records_json)) {
+        if (!isWellFormedRecord(rec)) {
+          result.dropped += 1;
+          drop(db, "malformed_record", { origin: originRepoId });
+          continue;
+        }
+        const computed = hashSharedMemoryRecord(stripHash(rec));
+        if (computed !== rec.record_hash) {
+          result.dropped += 1;
+          drop(db, "record_hash_mismatch", { origin: originRepoId });
+          continue;
+        }
+        if (pendingExists(db, rec.record_hash)) {
+          result.skipped += 1;
+          continue;
+        }
+        insertPending(db, rec, env, originRepoId, originLabel, nowEpoch);
+        result.imported += 1;
+        writeSharedAudit(db, "shared_memory_imported", `pending from ${originLabel}`, {
+          record_hash: rec.record_hash,
+          origin_repo_id: originRepoId
+        });
+      }
+    }
+    if (maxSeq > since) setMemoryMeta(db, cursorKey2, String(maxSeq));
+  }
+  return result;
+}
+var SIGNED_LOAD_BEARING_KEYS = ["origin_repo_id", "records_json", "revokes_json"];
+function hasSignedLoadBearingKeys(env) {
+  const signed = Array.isArray(env._signature_payload_keys) ? env._signature_payload_keys : [];
+  return SIGNED_LOAD_BEARING_KEYS.every((k) => signed.includes(k));
+}
+function parseCursor2(raw) {
+  if (raw === null) return 0;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 0 ? n : 0;
+}
+function parseStringArray(json) {
+  try {
+    const v = JSON.parse(json);
+    return Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+function parseRecords(json) {
+  try {
+    const v = JSON.parse(json);
+    return Array.isArray(v) ? v : [];
+  } catch {
+    return [];
+  }
+}
+function isWellFormedRecord(r2) {
+  if (!r2 || typeof r2 !== "object") return false;
+  const o = r2;
+  return typeof o.record_hash === "string" && typeof o.type === "string" && typeof o.title === "string" && typeof o.detail === "string" && typeof o.importance === "number" && typeof o.created_at_epoch === "number" && (o.superseded_by_hash === null || typeof o.superseded_by_hash === "string");
+}
+function stripHash(r2) {
+  return {
+    type: r2.type,
+    title: r2.title,
+    detail: r2.detail,
+    importance: r2.importance,
+    created_at_epoch: r2.created_at_epoch,
+    superseded_by_hash: r2.superseded_by_hash
+  };
+}
+function pendingExists(db, recordHash) {
+  return !!db.prepare(`SELECT 1 FROM shared_memory_pending WHERE record_hash = ? LIMIT 1`).get(recordHash);
+}
+function loadPending(db, recordHash) {
+  return db.prepare(
+    `SELECT id, record_hash, origin_repo_id, origin_repo_label, envelope_raw, record_json,
+                accepted_at_epoch, refused_at_epoch, expired_at_epoch
+           FROM shared_memory_pending WHERE record_hash = ? LIMIT 1`
+  ).get(recordHash) ?? null;
+}
+function insertPending(db, rec, env, originRepoId, originLabel, nowEpoch) {
+  db.prepare(
+    `INSERT OR IGNORE INTO shared_memory_pending
+       (record_hash, origin_repo_id, origin_repo_label, envelope_raw, record_json, received_at_epoch)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  ).run(rec.record_hash, originRepoId, originLabel, JSON.stringify(env), JSON.stringify(rec), nowEpoch);
+}
+function applyRevocation(db, recordHash, nowEpoch) {
+  const row = loadPending(db, recordHash);
+  if (!row) return false;
+  let changed = false;
+  if (row.accepted_at_epoch !== null) {
+    const iso = new Date(nowEpoch * 1e3).toISOString();
+    const res = db.prepare(
+      `UPDATE observations
+            SET valid_to = ?, expired_at = ?, valid_to_epoch = ?, expired_at_epoch = ?
+          WHERE origin = ?
+            AND expired_at IS NULL
+            AND json_extract(evidence, '$.record_hash') = ?`
+    ).run(iso, iso, nowEpoch, nowEpoch, `repo:${row.origin_repo_id}`, recordHash);
+    changed = res.changes > 0;
+  }
+  const p = db.prepare(`UPDATE shared_memory_pending SET expired_at_epoch = ? WHERE record_hash = ? AND expired_at_epoch IS NULL`).run(nowEpoch, recordHash);
+  changed = changed || p.changes > 0;
+  if (changed) writeSharedAudit(db, "shared_memory_revoked", `revoked ${recordHash}`, { record_hash: recordHash });
+  return changed;
+}
+function drop(db, reason, meta) {
+  recordTelemetry(db, "shared_memory_dropped", { reason, ...meta });
+  writeSharedAudit(db, "shared_memory_dropped", `dropped: ${reason}`, { reason, ...meta });
+}
+
+// src/shared-memory-export.ts
+init_config();
+import { homedir as homedir11 } from "os";
+import { join as join10, dirname as dirname13 } from "path";
+import { mkdirSync as mkdirSync12, chmodSync as chmodSync7, writeFileSync as writeFileSync9, renameSync as renameSync3, openSync as openSync3, fsyncSync as fsyncSync3, closeSync as closeSync3 } from "fs";
+
+// src/consolidation-config.ts
+init_config();
+var DEFAULT_CONSOLIDATION_CONFIG = {
+  enabled: true,
+  sessionSweepEnabled: true,
+  // llmEndpoint / llmModel deliberately UNSET: the shipped default is
+  // zero-LLM, zero-network, works offline on any machine.
+  summarizeAfterDays: 5,
+  // inside the 7-day conversation_turns prune window
+  retentionDays: 90,
+  importanceFloor: 2,
+  protectedTypes: ["decision", "cr_violation", "incident_near_miss"],
+  usageWarmupDays: 30,
+  usageDecay: 0.9,
+  reweightIntervalDays: 1,
+  promoteMinOccurrences: 3,
+  budgetMs: 3e3,
+  suggestUpgrades: true,
+  suggestIntervalDays: 30
+};
+function resolveConsolidationConfig() {
+  try {
+    const c = getConfig().memory?.consolidation;
+    if (!c) return { ...DEFAULT_CONSOLIDATION_CONFIG };
+    return { ...DEFAULT_CONSOLIDATION_CONFIG, ...c };
+  } catch {
+    return { ...DEFAULT_CONSOLIDATION_CONFIG };
+  }
+}
+
+// src/memory-llm.ts
+var LLM_API_KEY_ENV = "MASSU_MEMORY_LLM_API_KEY";
+var DEFAULT_BUDGET_MS = 2e4;
+var DEFAULT_MAX_CHARS = 900;
+var NOISE_PATTERNS = [
+  /<command-(name|message|args)>/i,
+  /<local-command-[^>]*>/i,
+  /^\s*<[a-z-]+>\s*$/i,
+  /^\s*(ok|okay|thanks|thank you|yes|no|yep|nope|sure|continue|proceed|go ahead)\s*[.!]?\s*$/i,
+  /^\s*\/[a-z-]+\s*$/i,
+  // a bare slash-command invocation
+  /system-reminder/i
+];
+function isSummarizableSignal(text) {
+  const t2 = text.trim();
+  if (t2.length < 25) return false;
+  return !NOISE_PATTERNS.some((re) => re.test(t2));
+}
+var CREDENTIAL_LABELS = ["api[_-]?key", "secret", "password", "token"];
+var LABELLED_CREDENTIAL = new RegExp(
+  `\\b[A-Za-z0-9_-]*(?:${CREDENTIAL_LABELS.join("|")})["'\\s:=]+[A-Za-z0-9_\\-/+]{16,}`,
+  "gi"
+);
+var SECRET_PATTERNS = [
+  [/\bms_live_[A-Za-z0-9_-]{6,}/g, "ms_live_[REDACTED]", "MASSU_LIVE_KEY"],
+  [/\bsk-[A-Za-z0-9_-]{16,}/g, "sk-[REDACTED]", "OPENAI_STYLE_KEY"],
+  [/\b(gh[pousr]|github_pat)_[A-Za-z0-9_]{16,}/g, "[REDACTED_TOKEN]", "GITHUB_TOKEN"],
+  [/\bsbp_[A-Za-z0-9]{16,}/g, "sbp_[REDACTED]", "SUPABASE_TOKEN"],
+  [/\bAKIA[0-9A-Z]{12,}/g, "[REDACTED_AWS_KEY]", "AWS_ACCESS_KEY"],
+  [
+    /\bey[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}/g,
+    "[REDACTED_JWT]",
+    "JWT"
+  ],
+  [LABELLED_CREDENTIAL, "[REDACTED_CREDENTIAL]", "LABELLED_CREDENTIAL"]
+];
+function redactSecrets(text) {
+  let out = text;
+  for (const [re, replacement] of SECRET_PATTERNS) out = out.replace(re, replacement);
+  return out;
+}
+function containsSecret(text) {
+  for (const [re, , name] of SECRET_PATTERNS) {
+    re.lastIndex = 0;
+    const hit = re.test(text);
+    re.lastIndex = 0;
+    if (hit) return { matched: true, patternName: name };
+  }
+  return { matched: false };
+}
+function extractiveSummary(sources, maxChars = DEFAULT_MAX_CHARS) {
+  const cleaned = sources.map((s, i) => ({ ...s, i, text: s.text.replace(/\s+/g, " ").trim() })).filter((s) => isSummarizableSignal(s.text));
+  if (cleaned.length === 0) return "";
+  const ranked = [...cleaned].sort((a, b) => b.weight - a.weight || a.i - b.i);
+  const picked = [];
+  let used = 0;
+  for (const s of ranked) {
+    const cost = s.text.length + 1;
+    if (used + cost > maxChars) continue;
+    picked.push(s);
+    used += cost;
+  }
+  if (picked.length === 0) {
+    return ranked[0].text.slice(0, maxChars);
+  }
+  picked.sort((a, b) => a.i - b.i);
+  return picked.map((s) => s.text).join(" ");
+}
+async function summarizeViaEndpoint(endpoint, model, material, budgetMs, maxChars) {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), budgetMs);
+    const apiKey = process.env[LLM_API_KEY_ENV];
+    const headers = { "content-type": "application/json" };
+    if (apiKey) headers["authorization"] = `Bearer ${apiKey}`;
+    let resp;
+    try {
+      resp = await fetch(`${endpoint.replace(/\/+$/, "")}/v1/chat/completions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model,
+          // a NAME/ALIAS the user configured — never a physical model id
+          messages: [
+            {
+              role: "system",
+              content: "You distill a software engineering session into ONE durable lesson a developer will read months later. Be concrete and factual. State what broke, what was tried and rejected, and what actually worked. Invent nothing that is not in the input."
+            },
+            { role: "user", content: material }
+          ],
+          max_tokens: 400,
+          temperature: 0.2
+        }),
+        signal: controller.signal
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    const text = data.choices?.[0]?.message?.content;
+    if (typeof text !== "string" || !text.trim()) return null;
+    return text.trim().slice(0, maxChars);
+  } catch {
+    return null;
+  }
+}
+async function summarizeText(sources, opts = {}) {
+  const cfg = opts.config ?? resolveConsolidationConfig();
+  const maxChars = opts.maxChars ?? DEFAULT_MAX_CHARS;
+  const budgetMs = opts.budgetMs ?? DEFAULT_BUDGET_MS;
+  const extractive = extractiveSummary(sources, maxChars);
+  if (!cfg.llmEndpoint || !cfg.llmModel || !extractive) {
+    return { text: extractive, tier: "extractive" };
+  }
+  const material = redactSecrets(
+    sources.map((s) => s.text.replace(/\s+/g, " ").trim()).filter(Boolean).join("\n")
+  );
+  const viaModel = await summarizeViaEndpoint(
+    cfg.llmEndpoint,
+    cfg.llmModel,
+    material,
+    budgetMs,
+    maxChars
+  );
+  return viaModel ? { text: viaModel, tier: "model" } : { text: extractive, tier: "extractive" };
+}
+
+// src/shared-memory-export.ts
+init_memory_db();
+var DEFAULT_EXPORT_CAPS = {
+  maxRecords: 200,
+  maxBytesPerRecord: 16384,
+  maxTotalBytes: 512e3
+};
+var EXPORT_SEQ_KEY = "shared_export_seq";
+var BACKUP_DONE_KEY = "shared_backup_at";
+function zero(enabled) {
+  return { enabled, published: false, exported: 0, refused: 0, refusals: [], seq: null };
+}
+function ensureSharingBackup(db, repoId, home, nowEpoch, backupDirOverride) {
+  if (getMemoryMeta(db, BACKUP_DONE_KEY)) return;
+  const backupDir = backupDirOverride ?? join10(home, ".massu", "shared", "backups", repoId);
+  const dest = join10(backupDir, `memory-${nowEpoch}.db`);
+  const snapshot = db.serialize();
+  mkdirSync12(dirname13(dest), { recursive: true, mode: 448 });
+  const tmp = `${dest}.tmp-${process.pid}`;
+  writeFileSync9(tmp, snapshot, { mode: 384 });
+  const fd = openSync3(tmp, "r+");
+  fsyncSync3(fd);
+  closeSync3(fd);
+  renameSync3(tmp, dest);
+  chmodSync7(dest, 384);
+  setMemoryMeta(db, BACKUP_DONE_KEY, String(nowEpoch));
+}
+async function exportSharedMemories(db, transport, opts = {}) {
+  const home = opts.home ?? homedir11();
+  const nowEpoch = opts.nowEpoch ?? Math.floor(Date.now() / 1e3);
+  const caps = opts.caps ?? DEFAULT_EXPORT_CAPS;
+  const config = getConfig();
+  const shareEnabled = opts.shareEnabled ?? config.memory?.share?.enabled ?? false;
+  if (!shareEnabled) return zero(false);
+  const tier = opts.tier ?? getCachedTierReadOnly(db);
+  if (!entitledForCrossRepoSurfacing(tier)) return zero(true);
+  const repoId = getRepoId(db) ?? mintRepoId(db);
+  const label = getRepoLabel();
+  ensureLocalShareKeypair(home);
+  const fingerprint = localSharePubkeyFingerprint(home);
+  upsertRepoRegistration(
+    {
+      repo_id: repoId,
+      label,
+      pubkey_fingerprint: fingerprint,
+      last_seen_path: getProjectRoot(),
+      share_enabled: true
+    },
+    home
+  );
+  try {
+    ensureSharingBackup(db, repoId, home, nowEpoch, opts.backupDir);
+  } catch (err) {
+    recordTelemetry(db, "shared_memory_export_refused", {
+      reason: "backup_failed",
+      detail: err instanceof Error ? err.message : String(err)
+    });
+    auditExportRefused(db, null, "backup_failed");
+    return { ...zero(true), refused: 1, refusals: [{ observation_id: null, reason: "backup_failed" }] };
+  }
+  const rows = db.prepare(
+    `SELECT id, type, title, detail, importance, created_at_epoch, origin
+         FROM observations
+        WHERE shareable = 1
+        ORDER BY id
+        LIMIT ?`
+  ).all(caps.maxRecords + 1);
+  if (rows.length > caps.maxRecords) {
+    recordTelemetry(db, "shared_memory_export_refused", { reason: "too_many_records", count: rows.length });
+    auditExportRefused(db, null, "too_many_records");
+    return { ...zero(true), refused: 1, refusals: [{ observation_id: null, reason: "too_many_records" }] };
+  }
+  const wasExported = db.prepare(`SELECT 1 FROM shared_memory_outbound WHERE record_hash = ? LIMIT 1`);
+  const refusals = [];
+  const records = [];
+  const outboundInserts = [];
+  for (const r2 of rows) {
+    if (!isLocalOrigin(r2.origin)) {
+      refusals.push({ observation_id: r2.id, reason: "non_local_origin" });
+      auditExportRefused(db, r2.id, "non_local_origin");
+      continue;
+    }
+    const title = r2.title ?? "";
+    const detail = r2.detail ?? "";
+    const sTitle = containsSecret(title);
+    const sDetail = containsSecret(detail);
+    if (sTitle.matched || sDetail.matched) {
+      const reason = `secret:${sTitle.patternName ?? sDetail.patternName}`;
+      refusals.push({ observation_id: r2.id, reason });
+      auditExportRefused(db, r2.id, reason);
+      continue;
+    }
+    if (home && (title.includes(home) || detail.includes(home))) {
+      refusals.push({ observation_id: r2.id, reason: "home_path" });
+      auditExportRefused(db, r2.id, "home_path");
+      continue;
+    }
+    const base = {
+      type: r2.type,
+      title,
+      detail,
+      importance: r2.importance,
+      created_at_epoch: r2.created_at_epoch,
+      superseded_by_hash: null
+    };
+    const record_hash = hashSharedMemoryRecord(base);
+    if (wasExported.get(record_hash)) continue;
+    const recordBytes = Buffer.byteLength(JSON.stringify({ ...base, record_hash }), "utf-8");
+    if (recordBytes > caps.maxBytesPerRecord) {
+      refusals.push({ observation_id: r2.id, reason: "record_too_large" });
+      auditExportRefused(db, r2.id, "record_too_large");
+      continue;
+    }
+    records.push({ ...base, record_hash });
+    outboundInserts.push({ hash: record_hash, id: r2.id });
+  }
+  const revokeRows = db.prepare(
+    `SELECT o.record_hash AS h
+         FROM shared_memory_outbound o
+         JOIN observations obs ON obs.id = o.observation_id
+        WHERE o.revoked_at_epoch IS NULL
+          AND obs.expired_at IS NOT NULL
+        LIMIT ?`
+  ).all(caps.maxRecords);
+  const revokedHashes = revokeRows.map((r2) => r2.h);
+  if (records.length === 0 && revokedHashes.length === 0) {
+    return { ...zero(true), refused: refusals.length, refusals };
+  }
+  const recordsJson = JSON.stringify(records);
+  if (Buffer.byteLength(recordsJson, "utf-8") > caps.maxTotalBytes) {
+    recordTelemetry(db, "shared_memory_export_refused", { reason: "envelope_too_large" });
+    auditExportRefused(db, null, "envelope_too_large");
+    return { ...zero(true), refused: refusals.length + 1, refusals: [...refusals, { observation_id: null, reason: "envelope_too_large" }] };
+  }
+  const seq = nextSeq(db);
+  const body = {
+    kind: SHARED_MEMORY_KIND,
+    origin_repo_id: repoId,
+    origin_repo_label: label,
+    seq,
+    issued_at: new Date(nowEpoch * 1e3).toISOString(),
+    records_json: recordsJson,
+    revokes_json: JSON.stringify(revokedHashes)
+  };
+  const envelope = signSharedMemoryEnvelope(body, home);
+  await transport.publish(envelope);
+  const insertOutbound = db.prepare(
+    `INSERT OR IGNORE INTO shared_memory_outbound (record_hash, observation_id, origin_repo_id, seq, exported_at_epoch)
+     VALUES (?, ?, ?, ?, ?)`
+  );
+  const markRevoked = db.prepare(
+    `UPDATE shared_memory_outbound SET revoked_at_epoch = ? WHERE record_hash = ? AND revoked_at_epoch IS NULL`
+  );
+  const commit = db.transaction(() => {
+    for (const o of outboundInserts) insertOutbound.run(o.hash, o.id, repoId, seq, nowEpoch);
+    for (const h of revokedHashes) markRevoked.run(nowEpoch, h);
+    setMemoryMeta(db, EXPORT_SEQ_KEY, String(seq));
+  });
+  commit();
+  recordTelemetry(db, "shared_memory_exported", { count: records.length, revoked: revokedHashes.length, seq });
+  auditExported(db, records.length, seq);
+  return { enabled: true, published: true, exported: records.length, refused: refusals.length, refusals, seq };
+}
+function nextSeq(db) {
+  const raw = getMemoryMeta(db, EXPORT_SEQ_KEY);
+  const last = raw !== null && Number.isInteger(Number(raw)) ? Number(raw) : 0;
+  return last + 1;
+}
+function auditExported(db, count, seq) {
+  writeSharedAudit(db, "shared_memory_exported", `exported ${count} record(s) at seq ${seq}`, { count, seq });
+}
+function auditExportRefused(db, obsId, reason) {
+  writeSharedAudit(db, "shared_memory_export_refused", `export refused: ${reason}`, { observation_id: obsId, reason });
+}
+
+// src/shared-memory-transport.ts
+import {
+  chmodSync as chmodSync8,
+  existsSync as existsSync16,
+  mkdirSync as mkdirSync13,
+  readdirSync as readdirSync2,
+  readFileSync as readFileSync11
+} from "fs";
+import { homedir as homedir12 } from "os";
+import { join as join11 } from "path";
+import { createHash as createHash5 } from "crypto";
+var REPO_ID_PATH_RE = /^[0-9a-f-]{36}$/;
+var CONTENT_HASH_RE = /^[0-9a-f]{64}$/;
+function sharedRootDir(home = homedir12()) {
+  return join11(home, ".massu", "shared");
+}
+function outboxDirFor(originRepoId, home = homedir12()) {
+  if (!REPO_ID_PATH_RE.test(originRepoId)) {
+    throw new Error(`refusing to use an unvalidated repo_id as a path component: ${originRepoId}`);
+  }
+  const rel = join11("outbox", originRepoId);
+  return assertContainedIn(sharedRootDir(home), rel, { allowNested: true });
+}
+function envelopeContentHash(env) {
+  return createHash5("sha256").update(JSON.stringify(env), "utf-8").digest("hex");
+}
+var LocalFsTransport = class {
+  constructor(home = homedir12()) {
+    this.home = home;
+  }
+  home;
+  async publish(env) {
+    const dir = outboxDirFor(env.origin_repo_id, this.home);
+    mkdirSync13(dir, { recursive: true, mode: 448 });
+    const hash = envelopeContentHash(env);
+    if (!CONTENT_HASH_RE.test(hash)) {
+      throw new Error(`refusing to write an envelope with a malformed content hash: ${hash}`);
+    }
+    const dest = assertContainedIn(dir, `${seqPrefix(env.seq)}-${hash}.json`, { allowNested: false });
+    atomicWriteFileSync(dest, JSON.stringify(env, null, 2));
+    chmodSync8(dest, 384);
+  }
+  async fetchSince(originRepoId, sinceSeq) {
+    if (!REPO_ID_PATH_RE.test(originRepoId)) return [];
+    let dir;
+    try {
+      dir = outboxDirFor(originRepoId, this.home);
+    } catch {
+      return [];
+    }
+    if (!existsSync16(dir)) return [];
+    const out = [];
+    for (const name of readdirSync2(dir)) {
+      if (!name.endsWith(".json")) continue;
+      const seqFromName = parseSeqPrefix(name);
+      if (seqFromName !== null && seqFromName <= sinceSeq) continue;
+      let env;
+      try {
+        const p = assertContainedIn(dir, name, { allowNested: false });
+        env = JSON.parse(readFileSync11(p, "utf-8"));
+      } catch {
+        continue;
+      }
+      if (typeof env?.seq === "number" && env.seq > sinceSeq) out.push(env);
+    }
+    out.sort((a, b) => a.seq - b.seq);
+    return out;
+  }
+};
+function seqPrefix(seq) {
+  const s = Number.isInteger(seq) && seq >= 0 ? seq : 0;
+  return String(s).padStart(16, "0");
+}
+function parseSeqPrefix(name) {
+  const m = name.match(/^(\d{1,16})-/);
+  return m ? Number(m[1]) : null;
+}
+
+// src/hooks/session-end.ts
+init_config();
+
+// src/analytics.ts
+init_config();
+var DEFAULT_WEIGHTS = {
+  bug_found: -5,
+  vr_failure: -10,
+  incident: -20,
+  cr_violation: -3,
+  vr_pass: 2,
+  clean_commit: 5,
+  successful_verification: 3
+};
+var DEFAULT_CATEGORIES = ["security", "architecture", "coupling", "tests", "rule_compliance"];
+function getWeights() {
+  return getConfig().analytics?.quality?.weights ?? DEFAULT_WEIGHTS;
+}
+function getCategories() {
+  return getConfig().analytics?.quality?.categories ?? DEFAULT_CATEGORIES;
+}
+function calculateQualityScore(db, sessionId) {
+  const weights = getWeights();
+  const categories = getCategories();
+  const observations = db.prepare(
+    "SELECT type, detail FROM observations WHERE session_id = ? LIMIT 10000"
+  ).all(sessionId);
+  let score = 50;
+  const breakdown = Object.fromEntries(
+    categories.map((c) => [c, 0])
+  );
+  for (const obs of observations) {
+    const weight = weights[obs.type] ?? 0;
+    score += weight;
+    const desc = (obs.detail ?? "").toLowerCase();
+    for (const category of categories) {
+      if (desc.includes(category)) {
+        breakdown[category] += weight;
+      }
+    }
+  }
+  return {
+    score: Math.max(0, Math.min(100, score)),
+    breakdown
+  };
+}
+function storeQualityScore(db, sessionId, score, breakdown) {
+  db.prepare(`
+    INSERT INTO session_quality_scores
+    (session_id, score, security_score, architecture_score, coupling_score, test_score, rule_compliance_score)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    sessionId,
+    score,
+    breakdown.security ?? 0,
+    breakdown.architecture ?? 0,
+    breakdown.coupling ?? 0,
+    breakdown.tests ?? 0,
+    breakdown.rule_compliance ?? 0
+  );
+}
+function backfillQualityScores(db) {
+  const sessions = db.prepare(`
+    SELECT DISTINCT s.session_id
+    FROM sessions s
+    LEFT JOIN session_quality_scores q ON s.session_id = q.session_id
+    WHERE q.session_id IS NULL
+    LIMIT 100000
+  `).all();
+  let backfilled = 0;
+  for (const session of sessions) {
+    const { score, breakdown } = calculateQualityScore(db, session.session_id);
+    storeQualityScore(db, session.session_id, score, breakdown);
+    backfilled++;
+  }
+  return backfilled;
+}
+
 // src/prompt-analyzer.ts
 init_config();
-import { createHash as createHash5 } from "crypto";
+import { createHash as createHash6 } from "crypto";
 
 // src/security-utils.ts
 function escapeRegex(str) {
@@ -7313,7 +7564,7 @@ function categorizePrompt(promptText) {
 }
 function hashPrompt(promptText) {
   const normalized = promptText.toLowerCase().replace(/\s+/g, " ").trim();
-  return createHash5("sha256").update(normalized).digest("hex").slice(0, 16);
+  return createHash6("sha256").update(normalized).digest("hex").slice(0, 16);
 }
 function detectOutcome(followUpPrompts, assistantResponses) {
   let correctionsNeeded = 0;
@@ -7926,7 +8177,7 @@ ${d.decision}`.trim(),
 
 // src/memory-consolidate.ts
 init_memory_db();
-import { createHash as createHash6 } from "crypto";
+import { createHash as createHash7 } from "crypto";
 import { existsSync as existsSync17, mkdirSync as mkdirSync14, writeFileSync as writeFileSync10 } from "fs";
 import { join as join12 } from "path";
 init_memory_embedder();
@@ -8101,7 +8352,7 @@ ${r2.detail ?? ""}`.trim());
     const promptText = `${representative.title}${representative.detail ? `
 ${representative.detail}` : ""}`;
     const clusterKey = cluster.map((c) => c.title.toLowerCase().replace(/\s+/g, " ").trim()).sort().join("|");
-    const promptHash = createHash6("sha256").update(clusterKey).digest("hex").slice(0, 16);
+    const promptHash = createHash7("sha256").update(clusterKey).digest("hex").slice(0, 16);
     const candidatePath = join12(candidateDir, `${promptHash}.json`);
     if (existsSync17(candidatePath)) continue;
     if (dryRun) {
@@ -8432,6 +8683,9 @@ async function runSessionEnd(db, hookInput, deadlineAt) {
   const { session_id, cwd } = hookInput;
   {
     createSession(db, session_id);
+    const cloudCfg = getConfig().cloud;
+    const willTransmit = !!cloudCfg?.enabled && !!cloudCfg?.apiKey && !!cloudCfg?.endpoint && cloudCfg?.sync?.memory !== false;
+    if (willTransmit) markUnsent(db, session_id);
     const observations = db.prepare(
       "SELECT * FROM observations WHERE session_id = ? ORDER BY created_at_epoch ASC LIMIT 10000"
     ).all(session_id);
@@ -8510,18 +8764,17 @@ async function runSessionEnd(db, hookInput, deadlineAt) {
     archiveAndRegenerate(db, session_id);
     let openLease = null;
     try {
+      if (willTransmit) markUnsent(db, session_id);
       const drained = await drainSyncQueue(db, deadlineAt);
       if (drained.deferred > 0) {
         process.stderr.write(`[massu] session-end: deferred ${drained.deferred} queued sync item(s) to the next run
 `);
       }
-      const cloudCfg = getConfig().cloud;
-      const willTransmit = !!cloudCfg?.enabled && !!cloudCfg?.apiKey && !!cloudCfg?.endpoint && cloudCfg?.sync?.memory !== false;
       const lease = willTransmit ? leaseLearning(db) : null;
       openLease = lease;
-      const syncPayload = buildSyncPayload(db, session_id, observations, summary, lease);
-      const result = await syncToCloud(db, syncPayload, { deadlineAt });
-      if (lease) {
+      const rules = buildRulesPayload(db, lease);
+      if (lease && Object.keys(rules).length > 0) {
+        const result = await syncToCloud(db, rules, { deadlineAt, enqueueOnFailure: false });
         if (result.transmitted === true) {
           ackLearning(db, lease);
         } else {
@@ -8529,6 +8782,7 @@ async function runSessionEnd(db, hookInput, deadlineAt) {
         }
       }
       openLease = null;
+      if (willTransmit) await uploadHistory(db, { which: "unsent", first: session_id, deadlineAt });
       try {
         if (phaseBudget(deadlineAt, "team promotion pull", Infinity) !== null) {
           await pullTeamPromotions(db);
@@ -8550,30 +8804,11 @@ async function runSessionEnd(db, hookInput, deadlineAt) {
     }
   }
 }
-function buildSyncPayload(db, sessionId, observations, summary, lease) {
+function buildRulesPayload(db, lease) {
   const promotions = lease?.promotions ?? [];
   const revocations = lease?.revocations ?? [];
   const funnelEvents = lease?.events ?? [];
   return {
-    sessions: [{
-      local_session_id: sessionId,
-      summary: summary.request ?? void 0,
-      started_at: void 0,
-      // Will be filled from session data if available
-      ended_at: (/* @__PURE__ */ new Date()).toISOString(),
-      turns: 0,
-      tokens_used: 0,
-      estimated_cost: 0,
-      tools_used: []
-    }],
-    observations: observations.map((o, idx) => ({
-      local_observation_id: `${sessionId}_obs_${idx}`,
-      session_id: sessionId,
-      type: o.type,
-      content: o.title + (o.detail ? `: ${o.detail}` : ""),
-      importance: o.importance ?? 3,
-      file_path: void 0
-    })),
     ...promotions.length > 0 ? {
       rule_promotions: promotions.map((p) => {
         const recurrence = getRecurrenceCountForPromptHash(db, p.prompt_hash);

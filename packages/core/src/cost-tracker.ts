@@ -19,6 +19,16 @@ function p(baseName: string): string {
   return `${getConfig().toolPrefix}_${baseName}`;
 }
 
+/** One model's usage on one UTC day of a session. */
+export interface CostDay {
+  day: string;
+  model: string;
+  tokens: number;
+  costUsd: number;
+  pricedResponses: number;
+  unpricedResponses: number;
+}
+
 export type CostStatus = 'priced' | 'partial' | 'unknown';
 
 /**
@@ -40,6 +50,8 @@ export interface SessionCostSlice {
   unpricedModels: string[];
   /** Model of the last response in the slice ('' when none). */
   model: string;
+  /** The same usage split by UTC day and model, so a session that runs for days is not billed to one. */
+  days: CostDay[];
   /** Id of the last response counted, so the next slice skips its remaining lines. */
   lastMessageId: string | null;
 }
@@ -60,8 +72,9 @@ export function costTranscriptEntries(
   const overrides = configPriceOverrides();
   const out: SessionCostSlice = {
     inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0,
-    pricedResponses: 0, unpricedResponses: 0, unpricedModels: [], model: '', lastMessageId: null,
+    pricedResponses: 0, unpricedResponses: 0, unpricedModels: [], model: '', days: [], lastMessageId: null,
   };
+  const days = new Map<string, CostDay>();
   const seen = new Set<string>();
   if (opts.skipMessageId) seen.add(opts.skipMessageId);
   const unpriced = new Set<string>();
@@ -83,17 +96,27 @@ export function costTranscriptEntries(
     out.outputTokens += t.output;
     out.cacheReadTokens += t.cacheRead;
     out.cacheWriteTokens += t.cacheWrite5m + t.cacheWrite1h;
+    const day = /^\d{4}-\d{2}-\d{2}T/.test(entry.timestamp ?? '') ? entry.timestamp!.slice(0, 10) : '';
+    const dayKey = `${day} ${msg.model ?? ''}`;
+    const bucket = days.get(dayKey)
+      ?? { day, model: msg.model ?? '', tokens: 0, costUsd: 0, pricedResponses: 0, unpricedResponses: 0 };
+    days.set(dayKey, bucket);
+    bucket.tokens += t.input + t.output + t.cacheRead + t.cacheWrite5m + t.cacheWrite1h;
     const dollars = priceResponse(resolveModelPrice(msg.model, overrides), usage);
     if (dollars === null) {
       out.unpricedResponses++;
+      bucket.unpricedResponses++;
       unpriced.add(msg.model ?? 'unknown');
     } else {
       out.costUsd += dollars;
       out.pricedResponses++;
+      bucket.costUsd += dollars;
+      bucket.pricedResponses++;
     }
     if (msg.model) out.model = msg.model;
   }
   out.unpricedModels = [...unpriced].sort();
+  out.days = [...days.values()];
   return out;
 }
 
@@ -136,6 +159,7 @@ export function storeSessionCost(
     ...slice.unpricedModels,
   ])].sort().join(',');
   const model = slice.model || String(prev?.model ?? '') || null;
+  db.transaction(() => {
   db.prepare(`
     INSERT INTO session_costs
       (session_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
@@ -155,6 +179,20 @@ export function storeSessionCost(
     num('estimated_cost_usd') + slice.costUsd, priced, unpricedCount, unpricedModels,
     costStatusOf(priced, unpricedCount), PRICING_VERSION,
   );
+  if (mode === 'replace') db.prepare('DELETE FROM session_cost_days WHERE session_id = ?').run(sessionId);
+  const addDay = db.prepare(`
+    INSERT INTO session_cost_days
+      (session_id, day, model, tokens, cost_usd, priced_responses, unpriced_responses)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(session_id, day, model) DO UPDATE SET
+      tokens = tokens + excluded.tokens, cost_usd = cost_usd + excluded.cost_usd,
+      priced_responses = priced_responses + excluded.priced_responses,
+      unpriced_responses = unpriced_responses + excluded.unpriced_responses
+  `);
+  for (const d of slice.days) {
+    addDay.run(sessionId, d.day, d.model, d.tokens, d.costUsd, d.pricedResponses, d.unpricedResponses);
+  }
+  })();
 }
 
 /**
@@ -169,6 +207,7 @@ export function markSessionCostUnknown(db: Database.Database, sessionId: string)
       total_tokens = 0, estimated_cost_usd = 0, priced_responses = 0, unpriced_responses = 0,
       unpriced_models = '', cost_status = 'unknown', pricing_version = excluded.pricing_version
   `).run(sessionId, PRICING_VERSION);
+  db.prepare('DELETE FROM session_cost_days WHERE session_id = ?').run(sessionId);
 }
 
 /**

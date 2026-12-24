@@ -51,6 +51,13 @@ describe('formatLicenseCheck()', () => {
   // unreachable server must NOT be reported as a Free downgrade. Before this,
   // both collapsed into the same "Free" line — the masking that hid the
   // validate-key 500 outage for 5 weeks.
+  it('a refused key FAILS and names the command that fixes it', () => {
+    const r = formatLicenseCheck({ source: 'user-file', tier: 'free', validUntil: '', outcome: 'key_refused' });
+    expect(r.status).toBe('fail');
+    expect(r.detail).toContain('refused');
+    expect(r.detail).toContain('massu login');
+  });
+
   it('P2-003 — server_error reports tier UNKNOWN, NOT a Free downgrade', () => {
     const r = formatLicenseCheck({ source: 'user-file', tier: 'free', validUntil: '', outcome: 'server_error' });
     expect(r.status).toBe('warn');

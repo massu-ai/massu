@@ -170,6 +170,11 @@ async function main(): Promise<void> {
       process.exit(result.exitCode);
       return;
     }
+    case 'sync': {
+      const { runSyncCommand } = await import('./commands/sync.ts');
+      process.exit((await runSyncCommand(args.slice(1))).exitCode);
+      return;
+    }
     case 'consolidate': {
       const { runConsolidateCommand } = await import('./commands/consolidate.ts');
       const result = await runConsolidateCommand(args.slice(1));
@@ -325,6 +330,7 @@ Commands:
   adapters <sub>    Third-party adapter registry: list | refresh | search | add-local | remove-local | install | resign
   rule <sub>        Auto-learning rule-candidate side-effects: record-shown <prompt_hash>
   consolidate       Run the memory consolidation pass (--dry-run, --json, --budget-ms N)
+  sync --history    Upload this project's past sessions to the dashboard (--dry-run to count only)
 
 Options:
   --help, -h        Show this help message

@@ -4,7 +4,7 @@
  *
  * ATTACK: cloud sync is DISABLED (the default seat state).
  *   session-end.ts:180  lease  = leaseLearning(db)        -> stamps lease_token on EVERY rule row
- *   session-end.ts:182  payload = buildSyncPayload(...)   -> willTransmit=false => payload rules = []
+ *   session-end.ts:182  payload = buildRulesPayload(...)   -> willTransmit=false => payload rules = []
  *   session-end.ts:183  result = await syncToCloud(...)   -> cloud-sync.ts:126-128 returns success:TRUE
  *   session-end.ts:184  if (result.success)
  *   session-end.ts:185      ackLearning(db, lease)        -> DELETE FROM t WHERE lease_token = ?
@@ -63,7 +63,7 @@ describe('ATTACK: ack fires without transmission when cloud sync is disabled', (
 
     // --- the REAL production sequence (session-end.ts, post-fix) ---
     const lease = leaseLearning(db);
-    // buildSyncPayload with willTransmit=false: the rules are NOT in the payload.
+    // buildRulesPayload with willTransmit=false: the rules are NOT in the payload.
     const payload = { sessions: [], observations: [] };
     const result = await syncToCloud(db, payload as never);
 

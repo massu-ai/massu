@@ -189,7 +189,9 @@ fi
 
 # -------------------------------------------------------
 # Check 6: RLS coverage in migrations
-# Every CREATE TABLE should have ENABLE ROW LEVEL SECURITY
+# Every CREATE TABLE, in any schema, should have ENABLE ROW LEVEL SECURITY. There is no
+# exception for a private schema: a later grant can open it, and a text search cannot list
+# every way to write one.
 # -------------------------------------------------------
 echo "Check 6: RLS enabled for all tables in migrations"
 TABLES_WITHOUT_RLS=0
@@ -198,8 +200,9 @@ if [ -d "$MIGRATIONS_DIR" ]; then
   while IFS= read -r MIGRATION_FILE; do
     # Extract table names: grep for CREATE TABLE, then extract the table name
     while IFS= read -r LINE; do
-      # Extract table name from "CREATE TABLE [IF NOT EXISTS] [public.]name"
-      TABLE_NAME=$(echo "$LINE" | sed -E 's/.*CREATE TABLE( IF NOT EXISTS)?( public\.)?[ ]*([a-z_]+).*/\3/')
+      # Extract table name from "CREATE TABLE [IF NOT EXISTS] [schema.]name"
+      TABLE_NAME=$(echo "$LINE" | sed -E 's/.*CREATE TABLE( IF NOT EXISTS)?[ ]*([a-z0-9_]+\.)?([a-z0-9_]+).*/\2\3/')
+      TABLE_NAME="${TABLE_NAME#public.}"
       [ -z "$TABLE_NAME" ] && continue
       TOTAL_TABLES=$((TOTAL_TABLES + 1))
       # Search all migration files for ALTER TABLE <name> ENABLE ROW LEVEL SECURITY

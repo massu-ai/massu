@@ -6,7 +6,7 @@
 // mapping (getRecurrenceCountForPromptHash). The mapping is the CR-39 effectiveness
 // data path: a wrong key would silently send `null` for EVERY rule and break the
 // dashboard's effectiveness table with nothing catching it — so it is tested at its
-// source (buildSyncPayload is thin glue over getRecurrenceCountForPromptHash).
+// source (buildRulesPayload is thin glue over getRecurrenceCountForPromptHash).
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import Database from 'better-sqlite3';

@@ -8,7 +8,8 @@
 // Dependencies: P1-002, P5-001, P5-002
 // ============================================================
 
-import { getMemoryDb, endSession, addSummary, createSession, addConversationTurn, addToolCallDetail, getLastProcessedLine, setLastProcessedLine, getRecurrenceCountForPromptHash, embedMissingObservations, getMemoryMeta, setMemoryMeta, tryAcquireMetaLease, releaseMetaLease } from '../memory-db.ts';
+import { uploadHistory } from '../cloud-history.ts';
+import { getMemoryDb, markUnsent, endSession, addSummary, createSession, addConversationTurn, addToolCallDetail, getLastProcessedLine, setLastProcessedLine, getRecurrenceCountForPromptHash, embedMissingObservations, getMemoryMeta, setMemoryMeta, tryAcquireMetaLease, releaseMetaLease } from '../memory-db.ts';
 // Layer 2: learned rules are delivered under a lease/ack contract — a promoted
 // rule is deleted ONLY when the server confirms it. See rule-delivery.ts.
 import { leaseLearning, ackLearning, nackLearning, type LearningLease } from '../rule-delivery.ts';
@@ -167,6 +168,14 @@ async function runSessionEnd(
     {
       // Ensure session exists
       createSession(db, session_id);
+
+      // Marked now, so a run killed halfway is still sent later, and again below once the
+      // numbers are final. Only a confirmed upload clears a mark (cloud-history.ts).
+      const cloudCfg = getConfig().cloud;
+      const willTransmit =
+        !!cloudCfg?.enabled && !!cloudCfg?.apiKey && !!cloudCfg?.endpoint &&
+        cloudCfg?.sync?.memory !== false;
+      if (willTransmit) markUnsent(db, session_id);
 
       // 1. Get all observations for this session. LIMIT 10000 caps per-session
       // observation count (P-DG-001) — a long session has thousands; 10000 is
@@ -332,14 +341,16 @@ async function runSessionEnd(
       // exception would otherwise sit until its TTL expires.
       let openLease: LearningLease | null = null;
       try {
-        // 7a. Drain pending sync queue, inside the run's deadline. Items it has no time
+        if (willTransmit) markUnsent(db, session_id);
+
+        // 7a. Drain the queue older versions filled, inside the run's deadline. Items it has no time
         // for stay queued with their retry count untouched (skip is not failure).
         const drained = await drainSyncQueue(db, deadlineAt);
         if (drained.deferred > 0) {
           process.stderr.write(`[massu] session-end: deferred ${drained.deferred} queued sync item(s) to the next run\n`);
         }
 
-        // 7b. Sync current session data.
+        // 7b. Send the learned rules, then the sessions (7b-2).
         //
         // LEARNED RULES ARE LEASED, NOT DRAINED (Layer 2). The old code DELETED
         // the team-promotion / revocation / funnel rows the instant it read them
@@ -351,15 +362,11 @@ async function runSessionEnd(
         // Only LEASE when the rules will actually be put on the wire. A seat with
         // cloud sync off (every Free/Pro local-only seat) must not lease at all —
         // there is nothing to deliver them to, and an unleased row is untouchable.
-        const cloudCfg = getConfig().cloud;
-        const willTransmit =
-          !!cloudCfg?.enabled && !!cloudCfg?.apiKey && !!cloudCfg?.endpoint &&
-          cloudCfg?.sync?.memory !== false;
         const lease = willTransmit ? leaseLearning(db) : null;
         openLease = lease;
-        const syncPayload = buildSyncPayload(db, session_id, observations, summary, lease);
-        const result = await syncToCloud(db, syncPayload, { deadlineAt });
-        if (lease) {
+        const rules = buildRulesPayload(db, lease);
+        if (lease && Object.keys(rules).length > 0) {
+          const result = await syncToCloud(db, rules, { deadlineAt, enqueueOnFailure: false });
           // ACK ONLY ON A REAL RECEIPT (`transmitted`), never on `success` alone.
           // `syncToCloud` returns success:true when cloud sync is DISABLED — nothing
           // was sent. Acking on that would delete every learned rule on a local-only
@@ -373,6 +380,9 @@ async function runSessionEnd(
           }
         }
         openLease = null;
+
+        // 7b-2. This session and any earlier one the cloud has not confirmed.
+        if (willTransmit) await uploadHistory(db, { which: 'unsent', first: session_id, deadlineAt });
 
         // 7c. Team-shared promotion PULL (PB-006). Best-effort, bounded by the
         // same request budget — materializes the org's promotions as reviewable
@@ -417,7 +427,7 @@ async function runSessionEnd(
 }
 
 /**
- * Build a sync payload from the current session data.
+ * The learned rules to send. Sessions go through uploadHistory.
  *
  * Layer 2: the learned rules come from a LEASE (`rule-delivery.ts`), never from a
  * destructive drain. The caller acks the lease when the server confirms receipt
@@ -430,11 +440,8 @@ async function runSessionEnd(
  * (unleased rows are simply omitted from the payload) rather than being shipped
  * into a request that would drop them.
  */
-function buildSyncPayload(
+function buildRulesPayload(
   db: import('better-sqlite3').Database,
-  sessionId: string,
-  observations: Array<Record<string, unknown>>,
-  summary: SessionSummary,
   lease: LearningLease | null
 ): SyncPayload {
   // A null lease means "we are not transmitting this session" — the learned rules
@@ -443,24 +450,6 @@ function buildSyncPayload(
   const revocations = lease?.revocations ?? [];
   const funnelEvents = lease?.events ?? [];
   return {
-    sessions: [{
-      local_session_id: sessionId,
-      summary: summary.request ?? undefined,
-      started_at: undefined, // Will be filled from session data if available
-      ended_at: new Date().toISOString(),
-      turns: 0,
-      tokens_used: 0,
-      estimated_cost: 0,
-      tools_used: [],
-    }],
-    observations: observations.map((o, idx) => ({
-      local_observation_id: `${sessionId}_obs_${idx}`,
-      session_id: sessionId,
-      type: o.type as string,
-      content: (o.title as string) + (o.detail ? `: ${o.detail}` : ''),
-      importance: (o.importance as number) ?? 3,
-      file_path: undefined,
-    })),
     ...(promotions.length > 0
       ? {
           rule_promotions: promotions.map((p) => {

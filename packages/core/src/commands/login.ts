@@ -254,6 +254,11 @@ export async function runLogin(argv: string[]): Promise<void> {
         // Tier resolved to Free — but WHY matters (P2-003). A server error or an
         // unreachable server must NOT be reported as a Free downgrade.
         switch (info.outcome) {
+          case 'key_refused':
+            console.log(
+              'Saved, but the Massu cloud REFUSED this key: it was cancelled, expired or mistyped. Create a new one at https://massu.ai/dashboard/settings and run this command again.'
+            );
+            break;
           case 'server_error':
             console.log(
               'Saved, but could NOT verify your key: the license server returned an error.'

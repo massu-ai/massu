@@ -13,6 +13,7 @@
 // marker requires shipping the sub-module split — there is no alternative
 // escape path.
 
+import { randomUUID } from 'crypto';
 import type Database from 'better-sqlite3';
 import { openDatabase } from './db-driver.ts';
 import { resolve, basename } from 'path';
@@ -92,8 +93,9 @@ export function sanitizeFts5QueryOr(raw: string): string {
  * v1 = the schema as of 2026-07-13 (the first version to carry a backup gate at all).
  * v2 = 2026-11-09: session_costs gains per-response pricing columns (cost_status,
  *      unpriced_models, priced_responses, unpriced_responses, pricing_version).
+ * v3 = 2026-12-23: session_cost_days, a session's cost per UTC day and model.
  */
-export const MEMORY_SCHEMA_VERSION = 2;
+export const MEMORY_SCHEMA_VERSION = 3;
 
 /**
  * Connection to the memory SQLite database.
@@ -766,6 +768,22 @@ export function initMemorySchema(db: Database.Database): void {
   addCostCol('unpriced_responses', `unpriced_responses INTEGER NOT NULL DEFAULT 0`);
   addCostCol('pricing_version', `pricing_version INTEGER NOT NULL DEFAULT 0`);
 
+  // The same cost split by UTC day and model (cost-tracker.ts CostDay). A session can run for
+  // days; its total alone cannot say which day the money was spent.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS session_cost_days (
+      session_id TEXT NOT NULL,
+      day TEXT NOT NULL,
+      model TEXT NOT NULL,
+      tokens INTEGER NOT NULL DEFAULT 0,
+      cost_usd REAL NOT NULL DEFAULT 0.0,
+      priced_responses INTEGER NOT NULL DEFAULT 0,
+      unpriced_responses INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (session_id, day, model),
+      FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+    );
+  `);
+
   // P1-002: Feature cost attribution
   db.exec(`
     CREATE TABLE IF NOT EXISTS feature_costs (
@@ -1430,6 +1448,25 @@ export function enqueueSyncPayload(db: Database.Database, payload: string): void
   }
 }
 
+/**
+ * A session the cloud has not confirmed. The value is a new token for each marking, so an
+ * upload clears only the mark it saw and never one set while it was running; or it is
+ * 'refused:<epoch ms>: <reason>', for a session the server refused, tried again a day later.
+ * Nothing but a confirmed upload removes a session for good.
+ */
+export const UNSENT_PREFIX = 'cloud_unsent:';
+
+export function markUnsent(db: Database.Database, sessionId: string): void {
+  db.prepare('INSERT OR REPLACE INTO memory_meta (key, value) VALUES (?, ?)').run(UNSENT_PREFIX + sessionId, randomUUID());
+}
+
+/** Settle the mark `token` stands for: remove it, or record why the server refused the session. */
+export function settleUnsent(db: Database.Database, sessionId: string, token: string | null, refused?: string): void {
+  const key = UNSENT_PREFIX + sessionId;
+  if (token !== null) db.prepare('DELETE FROM memory_meta WHERE key = ? AND value = ?').run(key, token);
+  if (refused !== undefined) db.prepare('INSERT OR IGNORE INTO memory_meta (key, value) VALUES (?, ?)').run(key, `refused:${Date.now()}: ${refused}`);
+}
+
 type PendingSyncRow = { id: number; retry_count: number; last_error: string | null; payload: string };
 
 /**
@@ -1873,6 +1910,10 @@ function rescueLearningFromStalePayloads(
       continue; // Unparseable payload cannot contain a recoverable rule.
     }
     try {
+      // Its sessions are still in this store: mark them, so they are rebuilt and sent later.
+      for (const s of (Array.isArray(payload.sessions) ? payload.sessions : []) as Array<{ local_session_id?: unknown }>) {
+        if (typeof s?.local_session_id === 'string') markUnsent(db, s.local_session_id);
+      }
       const promotions = Array.isArray(payload.rule_promotions) ? payload.rule_promotions : [];
       for (const p of promotions as TeamPromotionOutbound[]) {
         enqueueTeamPromotion(db, p);
@@ -1914,8 +1955,7 @@ export function dequeuePendingSync(
   // (cloud-sync strips them — they live under the lease/ack contract instead), but
   // payloads queued by an OLDER build still can. So before deleting anything, we
   // pull any learned rules back out into their durable outbound stores, where they
-  // will be retried forever. Sessions/observations remain best-effort and are
-  // discarded here, loudly, as before.
+  // will be retried forever. The payload's sessions are marked unsent and rebuilt from this store.
   const stale = db.prepare(
     'SELECT id, retry_count, last_error, payload FROM pending_sync WHERE retry_count >= 10 LIMIT 10000'
   ).all() as Array<{ id: number; retry_count: number; last_error: string | null; payload: string }>;

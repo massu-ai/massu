@@ -2230,6 +2230,7 @@ __export(memory_db_exports, {
   PENDING_SYNC_MAX_ITEMS: () => PENDING_SYNC_MAX_ITEMS,
   SUMMARY_VALUE_COLUMNS: () => SUMMARY_VALUE_COLUMNS,
   TOOL_COST_EVENTS_RETENTION_DAYS: () => TOOL_COST_EVENTS_RETENTION_DAYS,
+  UNSENT_PREFIX: () => UNSENT_PREFIX,
   USAGE_COUNTER_ARMED_KEY: () => USAGE_COUNTER_ARMED_KEY,
   addConversationTurn: () => addConversationTurn,
   addFailureClass: () => addFailureClass,
@@ -2274,6 +2275,7 @@ __export(memory_db_exports, {
   isEmptySummaryValue: () => isEmptySummaryValue,
   linkSessionToTask: () => linkSessionToTask,
   markRecordSuperseded: () => markRecordSuperseded,
+  markUnsent: () => markUnsent,
   memoryTableHasTemporal: () => memoryTableHasTemporal,
   mergePlanProgress: () => mergePlanProgress,
   mergeSummaryRows: () => mergeSummaryRows,
@@ -2296,10 +2298,12 @@ __export(memory_db_exports, {
   searchObservations: () => searchObservations,
   setLastProcessedLine: () => setLastProcessedLine,
   setMemoryMeta: () => setMemoryMeta,
+  settleUnsent: () => settleUnsent,
   tryAcquireMetaLease: () => tryAcquireMetaLease,
   upsertObservationEmbedding: () => upsertObservationEmbedding,
   usageWarmupElapsed: () => usageWarmupElapsed
 });
+import { randomUUID } from "crypto";
 import { basename as basename2 } from "path";
 import { existsSync as existsSync8 } from "fs";
 function sanitizeFts5Query(raw) {
@@ -2808,6 +2812,19 @@ function initMemorySchema(db) {
   addCostCol("unpriced_responses", `unpriced_responses INTEGER NOT NULL DEFAULT 0`);
   addCostCol("pricing_version", `pricing_version INTEGER NOT NULL DEFAULT 0`);
   db.exec(`
+    CREATE TABLE IF NOT EXISTS session_cost_days (
+      session_id TEXT NOT NULL,
+      day TEXT NOT NULL,
+      model TEXT NOT NULL,
+      tokens INTEGER NOT NULL DEFAULT 0,
+      cost_usd REAL NOT NULL DEFAULT 0.0,
+      priced_responses INTEGER NOT NULL DEFAULT 0,
+      unpriced_responses INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (session_id, day, model),
+      FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+    );
+  `);
+  db.exec(`
     CREATE TABLE IF NOT EXISTS feature_costs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       feature_key TEXT NOT NULL,
@@ -3238,6 +3255,14 @@ function enqueueSyncPayload(db, payload) {
     discardPendingSync(db, overflow, `over the queue limit (${PENDING_SYNC_MAX_ITEMS} items / ${PENDING_SYNC_MAX_AGE_DAYS} days)`);
   }
 }
+function markUnsent(db, sessionId) {
+  db.prepare("INSERT OR REPLACE INTO memory_meta (key, value) VALUES (?, ?)").run(UNSENT_PREFIX + sessionId, randomUUID());
+}
+function settleUnsent(db, sessionId, token, refused) {
+  const key = UNSENT_PREFIX + sessionId;
+  if (token !== null) db.prepare("DELETE FROM memory_meta WHERE key = ? AND value = ?").run(key, token);
+  if (refused !== void 0) db.prepare("INSERT OR IGNORE INTO memory_meta (key, value) VALUES (?, ?)").run(key, `refused:${Date.now()}: ${refused}`);
+}
 function discardPendingSync(db, rows, why) {
   if (rows.length === 0) return 0;
   reportDiscard(rows.length, deletePendingRows(db, rows), why);
@@ -3423,6 +3448,9 @@ function rescueLearningFromStalePayloads(db, stale) {
       continue;
     }
     try {
+      for (const s of Array.isArray(payload.sessions) ? payload.sessions : []) {
+        if (typeof s?.local_session_id === "string") markUnsent(db, s.local_session_id);
+      }
       const promotions = Array.isArray(payload.rule_promotions) ? payload.rule_promotions : [];
       for (const p of promotions) {
         enqueueTeamPromotion(db, p);
@@ -4200,7 +4228,7 @@ function scoreFailureClasses(db, matchText, filePath, promptContext, weights) {
   }
   return bestMatch;
 }
-var MEMORY_SCHEMA_VERSION, TOOL_COST_EVENTS_RETENTION_DAYS, PENDING_SYNC_MAX_ITEMS, PENDING_SYNC_MAX_AGE_DAYS, MAX_DRAFT_TEXT_LEN, FUNNEL_EVENT_OUTBOX_CAP, _temporalColCache, NEWEST_SUMMARY_ORDER, SUMMARY_VALUE_COLUMNS, PLAN_STATUS_RANK, CONSOLIDATION_LESSON_EVIDENCE, MEMORY_FILE_TITLE_PREFIX, MEMORY_FILE_TITLE_LIKE, USAGE_COUNTER_ARMED_KEY;
+var MEMORY_SCHEMA_VERSION, TOOL_COST_EVENTS_RETENTION_DAYS, PENDING_SYNC_MAX_ITEMS, PENDING_SYNC_MAX_AGE_DAYS, UNSENT_PREFIX, MAX_DRAFT_TEXT_LEN, FUNNEL_EVENT_OUTBOX_CAP, _temporalColCache, NEWEST_SUMMARY_ORDER, SUMMARY_VALUE_COLUMNS, PLAN_STATUS_RANK, CONSOLIDATION_LESSON_EVIDENCE, MEMORY_FILE_TITLE_PREFIX, MEMORY_FILE_TITLE_LIKE, USAGE_COUNTER_ARMED_KEY;
 var init_memory_db = __esm({
   "src/memory-db.ts"() {
     "use strict";
@@ -4213,10 +4241,11 @@ var init_memory_db = __esm({
     init_rule_candidate_store();
     init_hook_failure_signal();
     init_memory_embed_sweep();
-    MEMORY_SCHEMA_VERSION = 2;
+    MEMORY_SCHEMA_VERSION = 3;
     TOOL_COST_EVENTS_RETENTION_DAYS = 90;
     PENDING_SYNC_MAX_ITEMS = 500;
     PENDING_SYNC_MAX_AGE_DAYS = 30;
+    UNSENT_PREFIX = "cloud_unsent:";
     MAX_DRAFT_TEXT_LEN = 16384;
     FUNNEL_EVENT_OUTBOX_CAP = 2e4;
     _temporalColCache = /* @__PURE__ */ new WeakMap();
@@ -15244,8 +15273,9 @@ function cloudSyncRefusalBanner(db) {
   const r = readCloudSyncRefusal(db);
   if (!r) return null;
   return `=== MASSU CLOUD SYNC PAUSED ===
-The massu cloud refused uploads from this project (HTTP ${r.status}: ${r.reason || "no reason given"}) on ${r.at}. Nothing is being uploaded or queued; local memory is unaffected. It re-checks once a day and resumes on its own when the account allows it.
-=== END ===
+The massu cloud refused uploads from this project (HTTP ${r.status}: ${r.reason || "no reason given"}) on ${r.at}. Nothing is being uploaded; local memory is unaffected, and the sessions are sent once uploads are accepted again. ` + (r.status === 401 ? `To fix it, create a key at https://massu.ai/dashboard/settings and run: massu login
+` : `It re-checks once a day and resumes on its own when the account allows it.
+`) + `=== END ===
 
 `;
 }

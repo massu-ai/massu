@@ -13,49 +13,13 @@ import {
   handleCostToolCall,
   type SessionCostSlice,
 } from '../cost-tracker.ts';
+import { initMemorySchema, createSession } from '../memory-db.ts';
 import { PRICING_VERSION } from '../model-pricing.ts';
 import type { TranscriptEntry } from '../transcript-parser.ts';
 
 function createTestDb(): Database.Database {
   const db = new Database(':memory:');
-  db.pragma('journal_mode = WAL');
-
-  db.exec(`
-    CREATE TABLE sessions (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      session_id TEXT UNIQUE NOT NULL,
-      started_at TEXT NOT NULL,
-      started_at_epoch INTEGER NOT NULL
-    );
-
-    CREATE TABLE session_costs (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      session_id TEXT NOT NULL UNIQUE,
-      model TEXT,
-      input_tokens INTEGER NOT NULL DEFAULT 0,
-      output_tokens INTEGER NOT NULL DEFAULT 0,
-      cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-      cache_write_tokens INTEGER NOT NULL DEFAULT 0,
-      total_tokens INTEGER NOT NULL DEFAULT 0,
-      estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
-      created_at TEXT DEFAULT (datetime('now')),
-      cost_status TEXT NOT NULL DEFAULT 'unknown',
-      unpriced_models TEXT NOT NULL DEFAULT '',
-      priced_responses INTEGER NOT NULL DEFAULT 0,
-      unpriced_responses INTEGER NOT NULL DEFAULT 0,
-      pricing_version INTEGER NOT NULL DEFAULT 0
-    );
-
-    CREATE TABLE feature_costs (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      feature_key TEXT NOT NULL,
-      session_id TEXT NOT NULL,
-      tokens_used INTEGER NOT NULL DEFAULT 0,
-      estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
-      created_at TEXT DEFAULT (datetime('now'))
-    );
-  `);
-
+  initMemorySchema(db);
   return db;
 }
 
@@ -63,7 +27,7 @@ function slice(over: Partial<SessionCostSlice> = {}): SessionCostSlice {
   return {
     inputTokens: 1000, outputTokens: 500, cacheReadTokens: 200, cacheWriteTokens: 100, costUsd: 0.015,
     pricedResponses: 1, unpricedResponses: 0, unpricedModels: [], model: 'claude-sonnet-4-5',
-    lastMessageId: 'msg_1', ...over,
+    days: [], lastMessageId: 'msg_1', ...over,
   };
 }
 
@@ -185,6 +149,7 @@ describe('cost-tracker', () => {
   });
 
   describe('storeSessionCost', () => {
+    beforeEach(() => { for (const sid of ['s1', 's2']) createSession(db, sid); });
     it('stores one row, stamped with the pricing version, and accumulates on add', () => {
       storeSessionCost(db, 's1', slice(), 'replace');
       storeSessionCost(db, 's1', slice({ unpricedResponses: 1, unpricedModels: ['m-x'] }), 'add');

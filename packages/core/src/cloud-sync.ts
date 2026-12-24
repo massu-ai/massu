@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Massu. All rights reserved.
 // Licensed under BSL 1.1 - see LICENSE file for details.
 
+import { createHash } from 'crypto';
 import type Database from 'better-sqlite3';
 import { getConfig } from './config.ts';
 import {
@@ -14,6 +15,7 @@ import {
   setMemoryMeta,
 } from './memory-db.ts';
 import type { RulePromotionEventType } from './memory-db.ts';
+import type { CloudSession } from './cloud-session.ts';
 import { stripLearningFromPayload } from './rule-delivery.ts';
 import { classifyVisibility } from './observation-extractor.ts';
 
@@ -23,17 +25,7 @@ import { classifyVisibility } from './observation-extractor.ts';
 // ============================================================
 
 export interface SyncPayload {
-  sessions?: Array<{
-    local_session_id: string;
-    project_name?: string;
-    summary?: string;
-    started_at?: string;
-    ended_at?: string;
-    turns?: number;
-    tokens_used?: number;
-    estimated_cost?: number;
-    tools_used?: string[];
-  }>;
+  sessions?: CloudSession[];
   observations?: Array<{
     local_observation_id: string;
     session_id?: string;
@@ -114,6 +106,10 @@ export interface SyncResult {
    * Never queued. 401/403 are account-level and pause sync (see CLOUD_SYNC_REFUSAL_KEY).
    */
   permanent?: boolean;
+  /** Of the permanent ones: the server refused the key or the plan, not this payload. */
+  accountRefused?: boolean;
+  /** The HTTP status of a permanent refusal. */
+  status?: number;
   /** Sync is paused by a recorded account-level refusal; nothing was sent. */
   paused?: boolean;
   synced: {
@@ -139,6 +135,8 @@ export interface CloudSyncRefusal {
   status: number;
   reason: string;
   at: string;
+  /** Which key was refused (a short hash). Another key is tried at once. */
+  key?: string;
 }
 
 /** 4xx except 408 (timeout) and 429 (rate limited): the same request will never succeed. */
@@ -157,6 +155,14 @@ export function readCloudSyncRefusal(db: Database.Database): CloudSyncRefusal | 
   }
 }
 
+const keyId = (apiKey: string): string => createHash('sha256').update(apiKey).digest('hex').slice(0, 12);
+
+/** The refusal that still pauses sending: recent, and about the key in use now. */
+function activeRefusal(db: Database.Database, apiKey: string): CloudSyncRefusal | null {
+  const r = readCloudSyncRefusal(db);
+  return r && r.key === keyId(apiKey) && Date.now() - Date.parse(r.at) < CLOUD_SYNC_RECHECK_MS ? r : null;
+}
+
 /** A session-start line while sync is paused, or null. The server's own reason, verbatim. */
 export function cloudSyncRefusalBanner(db: Database.Database): string | null {
   const r = readCloudSyncRefusal(db);
@@ -164,8 +170,10 @@ export function cloudSyncRefusalBanner(db: Database.Database): string | null {
   return (
     `=== MASSU CLOUD SYNC PAUSED ===\n` +
     `The massu cloud refused uploads from this project (HTTP ${r.status}: ${r.reason || 'no reason given'}) ` +
-    `on ${r.at}. Nothing is being uploaded or queued; local memory is unaffected. ` +
-    `It re-checks once a day and resumes on its own when the account allows it.\n` +
+    `on ${r.at}. Nothing is being uploaded; local memory is unaffected, and the sessions are sent once uploads are accepted again. ` +
+    (r.status === 401
+      ? `To fix it, create a key at https://massu.ai/dashboard/settings and run: massu login\n`
+      : `It re-checks once a day and resumes on its own when the account allows it.\n`) +
     `=== END ===\n\n`
   );
 }
@@ -284,8 +292,8 @@ export async function syncToCloud(
   }
 
   // A recorded account-level refusal pauses sending until the re-check window passes.
-  const refusal = readCloudSyncRefusal(db);
-  if (refusal && Date.now() - Date.parse(refusal.at) < CLOUD_SYNC_RECHECK_MS) {
+  const refusal = activeRefusal(db, cloud.apiKey);
+  if (refusal) {
     return {
       success: false,
       paused: true,
@@ -297,7 +305,9 @@ export async function syncToCloud(
   // Apply selective sync filters
   const filteredPayload: SyncPayload = {};
   if (cloud.sync?.memory !== false) {
-    filteredPayload.sessions = payload.sessions;
+    // The summary is the start of the person's first message, so it gets the observations' filter.
+    filteredPayload.sessions = payload.sessions?.map((s) =>
+      s.summary && classifyVisibility(s.summary, s.summary) === 'private' ? { ...s, summary: undefined } : s);
     // P-H020 (plan-stage-c-high-batch): consume classifyVisibility() to drop
     // observations whose title/detail matches PRIVATE_PATTERNS (Stripe keys,
     // env var names, file paths, Bearer tokens, etc.). Pre-fix: cloud-sync
@@ -414,7 +424,8 @@ export async function syncToCloud(
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${cloud.apiKey}`,
         },
-        body: JSON.stringify(filteredPayload),
+        // Cutting a text can split an emoji, and Postgres refuses the half that is left.
+        body: JSON.stringify(filteredPayload, (_k, v) => (typeof v === 'string' ? wellFormed(v) : v)),
         // P-H003: bounded request — AbortSignal.timeout fires AbortError when
         // the request stalls (DNS failure, TCP unreachable, slow server). Cleans
         // up before hook timeout kills the whole process.
@@ -439,7 +450,7 @@ export async function syncToCloud(
         break;
       }
 
-      if (refusal) {
+      if (readCloudSyncRefusal(db)) {
         try { setMemoryMeta(db, CLOUD_SYNC_REFUSAL_KEY, ''); } catch { /* re-checked next run */ }
       }
       const result = await response.json() as { synced?: { sessions?: number; observations?: number; analytics?: number } };
@@ -479,7 +490,7 @@ export async function syncToCloud(
     if (permanentStatus === 401 || permanentStatus === 403) {
       try {
         setMemoryMeta(db, CLOUD_SYNC_REFUSAL_KEY, JSON.stringify({
-          status: permanentStatus, reason: permanentReason, at: new Date().toISOString(),
+          status: permanentStatus, reason: permanentReason, at: new Date().toISOString(), key: keyId(cloud.apiKey),
         } satisfies CloudSyncRefusal));
         discardAllPendingSync(db, `the cloud refused this account (HTTP ${permanentStatus}: ${permanentReason})`);
       } catch (err) {
@@ -489,6 +500,8 @@ export async function syncToCloud(
     return {
       success: false,
       permanent: true,
+      status: permanentStatus,
+      accountRefused: permanentStatus === 401 || permanentStatus === 403,
       synced: { sessions: 0, observations: 0, analytics: 0, audit: 0 },
       error: lastError,
     };
@@ -544,8 +557,7 @@ export async function drainSyncQueue(
   const config = getConfig();
   if (!config.cloud?.enabled || !config.cloud?.apiKey) return out;
 
-  const refusal = readCloudSyncRefusal(db);
-  if (refusal && Date.now() - Date.parse(refusal.at) < CLOUD_SYNC_RECHECK_MS) return out;
+  if (activeRefusal(db, config.cloud.apiKey)) return out;
 
   const pending = dequeuePendingSync(db, 10);
   for (let i = 0; i < pending.length; i++) {
@@ -566,7 +578,7 @@ export async function drainSyncQueue(
       } else if (result.permanent) {
         // Refused for THIS payload (or the whole account, which already cleared the queue).
         discardPendingSync(db, [{ id: item.id, retry_count: item.retry_count, last_error: result.error ?? null, payload: item.payload }], result.error ?? 'permanent refusal');
-        if (readCloudSyncRefusal(db)) break;
+        if (result.accountRefused) break;
       } else {
         incrementRetryCount(db, item.id, result.error ?? 'Unknown error');
       }
@@ -576,6 +588,8 @@ export async function drainSyncQueue(
   }
   return out;
 }
+
+const wellFormed = (s: string): string => (s as string & { toWellFormed(): string }).toWellFormed();
 
 function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));

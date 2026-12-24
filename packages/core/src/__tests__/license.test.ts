@@ -412,6 +412,14 @@ describe('P2-003: validateLicense() outcome discriminator', () => {
     expect(result.outcome).toBe('server_error');
   });
 
+  it.each([
+    [401, 'application/json', 'key_refused'],
+    [403, 'text/html; charset=UTF-8', 'server_error'], // a proxy's own page says nothing about the key
+  ])('HTTP %i with %s → outcome "%s"', async (status, type, outcome) => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status, headers: { 'content-type': type } })));
+    expect((await validateLicense(apiKey)).outcome).toBe(outcome);
+  });
+
   it('fetch throws (network failure) with NO cache → outcome "network_error"', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('ECONNREFUSED'); }));
     const result = await validateLicense(apiKey);

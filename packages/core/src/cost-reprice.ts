@@ -42,10 +42,14 @@ export async function updateSessionCost(
   transcriptPath: string,
   attribute: Attributor = attributeFeatureCosts,
 ): Promise<void> {
-  const row = db.prepare('SELECT pricing_version FROM session_costs WHERE session_id = ?')
-    .get(sessionId) as { pricing_version: number } | undefined;
+  // A total with tokens but no day rows predates the per-day split: read the transcript again.
+  const row = db.prepare(`
+    SELECT pricing_version, total_tokens > 0 AND NOT EXISTS (
+      SELECT 1 FROM session_cost_days d WHERE d.session_id = c.session_id) AS undated
+    FROM session_costs c WHERE session_id = ?`)
+    .get(sessionId) as { pricing_version: number; undated: number } | undefined;
   const cursor = Number(getMemoryMeta(db, cursorKey(sessionId)) ?? '0') || 0;
-  const incremental = row?.pricing_version === PRICING_VERSION && cursor > 0;
+  const incremental = row?.pricing_version === PRICING_VERSION && !row.undated && cursor > 0;
   const from = incremental ? cursor : 0;
   const { entries, totalLines } = await parseTranscriptFrom(transcriptPath, from);
   const slice = costTranscriptEntries(entries, {

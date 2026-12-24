@@ -57,7 +57,7 @@ vi.stubGlobal('fetch', mockFetch);
 const { drainSyncQueue, MIN_SYNC_ATTEMPT_MS } = await import('../cloud-sync.ts');
 const { storeSessionCost } = await import('../cost-tracker.ts');
 const { parseTranscriptFrom } = await import('../transcript-parser.ts');
-const { tryAcquireMetaLease, releaseMetaLease, getMemoryMeta } = await import('../memory-db.ts');
+const { tryAcquireMetaLease, releaseMetaLease, getMemoryMeta, initMemorySchema, createSession } = await import('../memory-db.ts');
 const { runCoalesced } = await import('../hooks/session-end.ts');
 const { repriceStoredSessions } = await import('../cost-reprice.ts');
 
@@ -123,23 +123,13 @@ describe('drainSyncQueue under a deadline', () => {
 
 function costDb(): Database.Database {
   const db = new Database(':memory:');
-  db.exec(`CREATE TABLE session_costs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL UNIQUE,
-    project TEXT NOT NULL DEFAULT 'my-project', input_tokens INTEGER NOT NULL DEFAULT 0,
-    output_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-    cache_write_tokens INTEGER NOT NULL DEFAULT 0, total_tokens INTEGER NOT NULL DEFAULT 0,
-    estimated_cost_usd REAL NOT NULL DEFAULT 0.0, model TEXT,
-    duration_minutes REAL NOT NULL DEFAULT 0.0, tool_calls INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT DEFAULT (datetime('now')),
-    cost_status TEXT NOT NULL DEFAULT 'unknown', unpriced_models TEXT NOT NULL DEFAULT '',
-    priced_responses INTEGER NOT NULL DEFAULT 0, unpriced_responses INTEGER NOT NULL DEFAULT 0,
-    pricing_version INTEGER NOT NULL DEFAULT 0)`);
-  db.exec('CREATE TABLE memory_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+  initMemorySchema(db);
+  for (const sid of ['s', 'has', 'gone', 'busy', 'broken']) createSession(db, sid);
   return db;
 }
 const costSlice = (n: number) => ({
   inputTokens: n, outputTokens: n, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: n / 10,
-  pricedResponses: 1, unpricedResponses: 0, unpricedModels: [], model: 'm', lastMessageId: null,
+  pricedResponses: 1, unpricedResponses: 0, unpricedModels: [], model: 'm', days: [], lastMessageId: null,
 });
 
 describe('storeSessionCost keeps one row per session', () => {

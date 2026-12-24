@@ -21,5 +21,7 @@ coverage/
 # Agent working state, same category as session-state above. Observed untracked and
 # NOT ignored in the publish-only mirror on 2026-09-21, where a `git add -A` would have
 # committed it to the public repo.
-.claude/loop-state/
+# Runtime state of scripts/hooks/loop-circuit-breaker.sh, at any depth: a session started in a
+# subdirectory once wrote it there, past a root-anchored rule, and it was committed.
+**/.claude/loop-state/
 .massu/

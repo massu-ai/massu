@@ -313,7 +313,8 @@ export function isCloudFeatureAvailable(): boolean {
 export type LicenseValidationOutcome =
   | 'validated'      // server 200 + valid:true — tier is authoritative (may be free or paid)
   | 'rejected'       // server 200 + valid:false — key authoritatively invalid/Free
-  | 'server_error'   // server reachable but returned non-2xx (e.g. 500) — tier UNKNOWN
+  | 'key_refused'    // server 401/403 — this key is cancelled, expired or unknown
+  | 'server_error'   // server reachable but returned another non-2xx (e.g. 500) — tier UNKNOWN
   | 'network_error'  // fetch threw / timed out — server unreachable, tier UNKNOWN
   | 'grace'          // used a still-signed stale cache (server unreachable) — tier from cache
   | 'cache_fresh'    // used a <1h-old signed cache — no network call this time
@@ -469,9 +470,12 @@ export async function validateLicense(apiKey: string): Promise<LicenseInfo> {
           // Server said key is not valid — authoritative Free.
           return { tier: 'free', validUntil: '', features: [], outcome: 'rejected' };
         }
-        // Non-OK response (e.g. HTTP 500) — server reachable but errored. Tier
-        // is UNKNOWN, NOT Free. Record it and fall through to grace/fallback.
-        fallbackOutcome = 'server_error';
+        // Non-OK response — server reachable but no tier. UNKNOWN, NOT Free. Record it and
+        // fall through to grace/fallback. Only a JSON 401/403 is the license server refusing
+        // the key; a proxy in front of it can answer 403 with a page of its own.
+        const refused = (response.status === 401 || response.status === 403)
+          && (response.headers?.get('content-type') ?? '').includes('application/json');
+        fallbackOutcome = refused ? 'key_refused' : 'server_error';
       } catch {
         // Network failure / timeout — server unreachable. Tier UNKNOWN.
         fallbackOutcome = 'network_error';

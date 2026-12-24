@@ -20,7 +20,14 @@
 # --- Require jq ---
 command -v jq >/dev/null 2>&1 || exit 0
 
-STATE_DIR=".claude/loop-state"
+# Anchor to the project root, never the working directory. A relative ".claude/loop-state"
+# wrote into whatever directory the session started in (packages/core/, website/), where the
+# root .gitignore does not reach, so state files were committed there and then kept the tree
+# dirty; cost-tracker.sh reads the ROOT copy, so the two never agreed either. No "." fallback:
+# that is the same defect. Unresolvable root = do nothing (this hook never blocks).
+PROJECT_ROOT="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null)}"
+[ -n "$PROJECT_ROOT" ] && [ -d "$PROJECT_ROOT" ] || exit 0
+STATE_DIR="${PROJECT_ROOT:?}/.claude/loop-state"
 mkdir -p "$STATE_DIR"
 
 # Configurable thresholds
@@ -33,7 +40,7 @@ PASS_NUM=""
 while [[ "$#" -gt 0 ]]; do
     case $1 in
         --pass) PASS_NUM="$2"; shift ;;
-        --reset) rm -f "$STATE_DIR"/pass-* "$STATE_DIR"/circuit-breaker.json; echo "Circuit breaker state reset."; exit 0 ;;
+        --reset) rm -f "${STATE_DIR:?}"/pass-* "${STATE_DIR:?}"/circuit-breaker.json; echo "Circuit breaker state reset."; exit 0 ;;
         *) echo "Unknown parameter: $1"; exit 1 ;;
     esac
     shift

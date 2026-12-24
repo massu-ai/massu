@@ -10,6 +10,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > redistributed under the **Apache License 2.0**. Full license + NOTICE:
 > `packages/core/assets/embedder/MODEL-LICENSE`.
 
+## [2.7.0] - 2026-12-23
+
+### Added
+
+- **`massu sync --history` uploads the sessions you already have.** Add `--dry-run` to see how many
+  sessions would go and how many have a measured cost; a dry run sends nothing. Running it again is safe.
+- **Cost per day.** A session that runs over several days now puts its cost on the days it was spent.
+
+### Fixed
+
+- **The cloud dashboard now receives real numbers.** Each session used to be sent with 0 turns, 0 tokens,
+  a cost of 0 and no project name. It now sends its measured turns, tokens, cost, tools, start time and
+  project. Something that was not measured is left out and shows as a dash, never as 0.
+- **A failed upload no longer loses a session.** A session stays marked until the cloud confirms it, and
+  is built again from local memory for each attempt. This covers an outage, a refused key and a run that
+  was stopped halfway.
+- **A refused API key says so.** `massu doctor` and `massu login` name the problem and how to fix it,
+  instead of reporting a server error. After you change the key, uploads continue at once.
+- **A session summary that looks like it holds a secret is not uploaded.** Observations were already
+  filtered this way.
+
 ## [2.6.4] - 2026-12-15
 
 ### Fixed

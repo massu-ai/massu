@@ -441,6 +441,13 @@ export function formatLicenseCheck(input: {
 
   // Key present but Free. P2-003: a server error / unreachable server is NOT a
   // Free determination — the tier is UNKNOWN. Never report it as Free.
+  if (outcome === 'key_refused') {
+    return {
+      name: 'License',
+      status: 'fail',
+      detail: `The Massu cloud refused this API key (key present via ${label}): it was cancelled, expired or mistyped. Nothing is uploaded until you replace it: create a key at https://massu.ai/dashboard/settings, then run: massu login`,
+    };
+  }
   if (outcome === 'server_error') {
     return {
       name: 'License',

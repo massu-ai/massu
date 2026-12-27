@@ -23,7 +23,7 @@
  *
  * Plan: plan-2026-07-23-hook-latency-silent-loss-fixes, P3 (operator decision 2026-11-09).
  */
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { spawnSync } from 'child_process';
 import { mkdtempSync, writeFileSync, appendFileSync, rmSync, mkdirSync, existsSync } from 'fs';
@@ -59,7 +59,7 @@ const { storeSessionCost } = await import('../cost-tracker.ts');
 const { parseTranscriptFrom } = await import('../transcript-parser.ts');
 const { tryAcquireMetaLease, releaseMetaLease, getMemoryMeta, initMemorySchema, createSession } = await import('../memory-db.ts');
 const { runCoalesced } = await import('../hooks/session-end.ts');
-const { repriceStoredSessions } = await import('../cost-reprice.ts');
+const { repriceStoredSessions, updateSessionCost } = await import('../cost-reprice.ts');
 
 function queueDb(n: number): Database.Database {
   const db = new Database(':memory:');
@@ -168,12 +168,132 @@ describe('repriceStoredSessions', () => {
         attribute: () => {}, // feature attribution is covered in feature-cost-attribution.test.ts
         findTranscript: (sid) => (sid === 'has' ? join(dir, 'has.jsonl') : sid === 'broken' ? join(dir, 'missing-dir', 'x.jsonl') : null),
       });
-      expect(res).toEqual({ repriced: 1, markedUnknown: 1, busy: 1, failed: 1, remaining: 2 });
+      expect(res).toEqual({ repriced: 1, kept: 0, markedUnknown: 1, busy: 1, failed: 1, remaining: 2 });
       const rows = Object.fromEntries((db.prepare('SELECT session_id, cost_status, input_tokens, estimated_cost_usd FROM session_costs').all() as Array<Record<string, unknown>>)
         .map((r) => [r.session_id, r]));
       expect(rows.has).toMatchObject({ cost_status: 'priced', input_tokens: 2_000_000 });
       expect(rows.has.estimated_cost_usd as number).toBeCloseTo(6, 6);
       expect(rows.gone).toMatchObject({ cost_status: 'unknown' });
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('a new price list and a session whose transcript is gone', () => {
+  it('keeps the cost that was measured, and still knows which price list it is from', async () => {
+    const db = costDb();
+    const day = { day: '2026-12-01', model: 'm', tokens: 20, costUsd: 1, pricedResponses: 1, unpricedResponses: 0 };
+    storeSessionCost(db, 'gone', { ...costSlice(10), days: [day] });
+    db.prepare("UPDATE session_costs SET pricing_version = pricing_version - 1 WHERE session_id = 'gone'").run();
+    const read = () => ({
+      row: db.prepare('SELECT cost_status, total_tokens, estimated_cost_usd, pricing_version FROM session_costs').all(),
+      days: db.prepare('SELECT day, tokens, cost_usd FROM session_cost_days').all(),
+    });
+    const before = read();
+    expect(before.days).toHaveLength(1);
+    const res = await repriceStoredSessions(db, { attribute: () => {}, findTranscript: () => null });
+    expect(read()).toEqual(before);
+    expect(res).toEqual({ repriced: 0, kept: 1, markedUnknown: 0, busy: 0, failed: 0, remaining: 0 });
+    db.close();
+  });
+
+  it('kept rows do not hold up the rows after them', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kept-many-'));
+    try {
+      const db = costDb();
+      for (const sid of ['gone', 'busy', 'broken']) storeSessionCost(db, sid, costSlice(10));
+      storeSessionCost(db, 'has', costSlice(0));
+      db.exec('UPDATE session_costs SET pricing_version = pricing_version - 1');
+      const file = join(dir, 'has.jsonl');
+      writeFileSync(file, JSON.stringify({ type: 'assistant', message: { role: 'assistant', id: 'a', model: 'claude-opus-5-6', content: [],
+        usage: { input_tokens: 1_000_000, output_tokens: 0 } } }) + '\n');
+      const res = await repriceStoredSessions(db, { attribute: () => {}, batch: 2, findTranscript: (sid) => (sid === 'has' ? file : null) });
+      expect(res).toMatchObject({ repriced: 1, kept: 3, remaining: 0 });
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  describe('reading a whole transcript again', () => {
+    const turn = (id: string) => JSON.stringify({ type: 'assistant', message: { role: 'assistant', id, model: 'claude-opus-5-6', content: [],
+      usage: { input_tokens: 1_000_000, output_tokens: 0 } } }) + '\n';
+    const cost = (db: Database.Database) =>
+      db.prepare('SELECT cost_status, total_tokens, estimated_cost_usd FROM session_costs').get();
+    const olderList = (db: Database.Database) => db.exec('UPDATE session_costs SET pricing_version = pricing_version - 1');
+    let dir: string;
+    let file: string;
+    let db: Database.Database;
+    beforeEach(() => {
+      dir = mkdtempSync(join(tmpdir(), 'whole-'));
+      file = join(dir, 's.jsonl');
+      db = costDb();
+    });
+    afterEach(() => {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    it.each([
+      ['more lines, but none of the turns that were measured', () => turn('x') + '{}\n{}\n'],
+      ['only the last turn that was measured', () => turn('b')],
+    ])('a transcript that lost its older turns replaces nothing: %s', async (_name, left) => {
+      writeFileSync(file, turn('a') + turn('b'));
+      await updateSessionCost(db, 's', file, () => {});
+      olderList(db);
+      writeFileSync(file, left());
+      const read = () => [db.prepare('SELECT * FROM session_costs').all(), db.prepare('SELECT * FROM session_cost_days').all()];
+      const before = read();
+      await updateSessionCost(db, 's', file, () => {});
+      expect(read()).toEqual(before);
+    });
+
+    it('a complete transcript corrects a total that was too high', async () => {
+      writeFileSync(file, turn('a') + turn('b'));
+      await updateSessionCost(db, 's', file, () => {});
+      writeFileSync(file, turn('a') + turn('b') + turn('a')); // repeated, so it is counted twice
+      await updateSessionCost(db, 's', file, () => {});
+      expect(cost(db)).toMatchObject({ total_tokens: 3_000_000 });
+      olderList(db);
+      expect(await repriceStoredSessions(db, { attribute: () => {}, findTranscript: () => file })).toMatchObject({ remaining: 0 });
+      expect(cost(db)).toEqual({ cost_status: 'priced', total_tokens: 2_000_000, estimated_cost_usd: 8 });
+    });
+
+    it('a cost stored while the repricer was busy with another session is not wiped', async () => {
+      createSession(db, 'first');
+      storeSessionCost(db, 'first', costSlice(10));
+      storeSessionCost(db, 's', costSlice(0));
+      olderList(db);
+      writeFileSync(file, turn('a') + turn('b'));
+      await repriceStoredSessions(db, {
+        findTranscript: (sid) => (sid === 'first' ? file : null),
+        attribute: (d, sid) => {
+          if (sid === 'first') storeSessionCost(d, 's', { ...costSlice(2_000_000), costUsd: 8 });
+        },
+      });
+      expect(db.prepare("SELECT cost_status, estimated_cost_usd FROM session_costs WHERE session_id = 's'").get())
+        .toEqual({ cost_status: 'priced', estimated_cost_usd: 8 });
+    });
+  });
+
+  it('a kept session that goes on is priced whole, not only from its next turn', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kept-'));
+    try {
+      const db = costDb();
+      const file = join(dir, 's.jsonl');
+      const turn = (id: string) => JSON.stringify({ type: 'assistant', message: { role: 'assistant', id, model: 'claude-opus-5-6', content: [],
+        usage: { input_tokens: 1_000_000, output_tokens: 0 } } }) + '\n';
+      writeFileSync(file, turn('a') + turn('b'));
+      await updateSessionCost(db, 's', file, () => {});
+      // What a version without this price stored; then another session's run cannot find the transcript.
+      db.exec("UPDATE session_costs SET pricing_version = pricing_version - 1, cost_status = 'unknown', estimated_cost_usd = 0, priced_responses = 0, unpriced_responses = 2");
+      expect(await repriceStoredSessions(db, { attribute: () => {}, findTranscript: () => null })).toMatchObject({ kept: 1 });
+      writeFileSync(file, turn('a') + turn('b') + turn('c'));
+      await updateSessionCost(db, 's', file, () => {});
+      expect(db.prepare('SELECT cost_status, estimated_cost_usd, priced_responses, unpriced_responses FROM session_costs').get())
+        .toEqual({ cost_status: 'priced', estimated_cost_usd: 12, priced_responses: 3, unpriced_responses: 0 });
       db.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });

@@ -29,6 +29,11 @@
  *   5. (NEW) VERIFIED ON WRITE. A corrupt backup is worse than no backup, because you
  *      only discover it at the moment you need it. Every backup is `integrity_check`ed
  *      immediately after it is written, and a failing one is DELETED and raises.
+ *   6. FINISHED OR INVISIBLE. SQLite documents that an interrupted `VACUUM INTO` leaves an
+ *      incomplete file (sqlite.org/lang_vacuum.html). A copy is therefore written as
+ *      `<name>.db.partial` and renamed only once verified, and every run first removes what a
+ *      killed one left. Before this, cleanup ran only after a success, so a process killed
+ *      part-way left its copy behind for good and the next one started another.
  *
  * WHY `VACUUM INTO` AND NOT `cp`:
  * These databases run in WAL mode. A plain `cp` of the `.db` file captures only the last
@@ -41,8 +46,11 @@
 
 import type Database from 'better-sqlite3';
 import { openDatabase } from './db-driver.ts';
-import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync, copyFileSync, rmSync } from 'fs';
-import { resolve, join, basename, dirname } from 'path';
+import {
+  existsSync, mkdirSync, readdirSync, statSync, unlinkSync, copyFileSync, rmSync, renameSync,
+  openSync, readSync, closeSync,
+} from 'fs';
+import { resolve, join, basename, dirname, isAbsolute } from 'path';
 import { homedir } from 'os';
 
 /** Keep the last N backups per database. */
@@ -66,12 +74,17 @@ export interface DbBackupInfo {
 }
 
 /** Backups live OUTSIDE every repo. Never inside `.massu/` (which lives in the repo). */
-export function dbBackupsRoot(home: string = homedir()): string {
-  return resolve(home, '.massu', 'db-backups');
+export function dbBackupsRoot(home?: string): string {
+  // The seam a test run uses, in this process and in every process it starts, so no test
+  // copies a throwaway database into the real folder. An explicit `home` still wins.
+  const override = process.env.MASSU_DB_BACKUPS_DIR;
+  if (home === undefined && override && isAbsolute(override)) return override;
+  const homeDir = home ?? homedir();
+  return resolve(homeDir, '.massu', 'db-backups');
 }
 
 /** One namespace per project, so two repos never overwrite each other's snapshots. */
-export function projectBackupDir(projectRoot: string, home: string = homedir()): string {
+export function projectBackupDir(projectRoot: string, home?: string): string {
   const slug = basename(projectRoot).replace(/[^A-Za-z0-9._-]/g, '_') || 'project';
   return join(dbBackupsRoot(home), slug);
 }
@@ -81,7 +94,7 @@ export function backupStamp(nowMs: number): string {
   return new Date(nowMs).toISOString().replace(/[:.]/g, '-');
 }
 
-export function listDbBackups(projectRoot: string, home: string = homedir()): DbBackupInfo[] {
+export function listDbBackups(projectRoot: string, home?: string): DbBackupInfo[] {
   const dir = projectBackupDir(projectRoot, home);
   if (!existsSync(dir)) return [];
   const out: DbBackupInfo[] = [];
@@ -107,7 +120,7 @@ export function hasFreshDbBackup(
   projectRoot: string,
   dbPath: string,
   nowMs: number = Date.now(),
-  home: string = homedir(),
+  home?: string,
 ): boolean {
   const name = basename(dbPath, '.db');
   const backups = listDbBackups(projectRoot, home).filter((b) => b.db === name);
@@ -138,6 +151,106 @@ function integrityOk(dbPath: string): boolean {
   }
 }
 
+/** Another process is copying (or upgrading) this database right now. */
+export class DbBackupBusyError extends DbBackupError {}
+
+/** Locks this process already holds, so an upgrade can take its backup under its own lock. */
+const heldLocks = new Set<string>();
+
+/**
+ * Run `fn` as the only process copying or upgrading this database.
+ *
+ * The lock is a SQLite write lock on a small file, not a pid file: the operating system
+ * releases it when the holder dies, so a killed process never leaves a stale lock to judge.
+ *
+ * @throws {DbBackupBusyError} without waiting for the holder to finish, when another process holds it.
+ */
+export function withDbBackupLock<T>(projectRoot: string, dbPath: string, fn: () => T, home?: string): T {
+  const dir = projectBackupDir(projectRoot, home);
+  const lockPath = join(dir, `.${basename(dbPath, '.db')}.lock`);
+  if (heldLocks.has(lockPath)) return fn();
+  mkdirSync(dir, { recursive: true });
+  const lock = takeLock(lockPath, dbPath);
+  heldLocks.add(lockPath);
+  try {
+    return fn();
+  } finally {
+    heldLocks.delete(lockPath);
+    lock.close(); // ends the transaction, which is the lock
+  }
+}
+
+function takeLock(lockPath: string, dbPath: string): Database.Database {
+  let lock: Database.Database | null = null;
+  try {
+    // Opening an EMPTY file already writes to it (openDatabase sets auto_vacuum), so when two
+    // processes make the lock file at the same moment, the open itself can be refused.
+    lock = openDatabase(lockPath);
+    lock.pragma('busy_timeout = 0');
+    lock.exec('BEGIN IMMEDIATE');
+    return lock;
+  } catch (err) {
+    lock?.close();
+    const message = err instanceof Error ? err.message : String(err);
+    if (/locked|busy/i.test(message)) {
+      throw new DbBackupBusyError(`another process is already backing up or upgrading ${dbPath}`);
+    }
+    throw new DbBackupError(`cannot lock ${lockPath}: ${message}`);
+  }
+}
+
+/** Does the file start like a SQLite database? A copy killed part-way has a zeroed header. */
+function hasSqliteHeader(path: string): boolean {
+  const fd = openSync(path, 'r');
+  try {
+    const head = Buffer.alloc(16);
+    readSync(fd, head, 0, 16, 0);
+    return head.toString('latin1') === 'SQLite format 3\u0000';
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Remove what interrupted copies of one database left behind. Call only under its lock: that
+ * is what proves a `.partial` has no living writer.
+ *
+ * Versions before the lock wrote straight to `<name>.db` with a `-journal` beside it, and one
+ * may still be running from another install, so those are left alone for FRESH_WINDOW_MS. A
+ * file with a valid header is never removed here, only by retention.
+ */
+export function sweepInterruptedBackups(
+  projectRoot: string,
+  dbName: string,
+  nowMs: number = Date.now(),
+  home?: string,
+): number {
+  const dir = projectBackupDir(projectRoot, home);
+  if (!existsSync(dir)) return 0;
+  const files = new Set(readdirSync(dir));
+  const stamped = /^(.+)-\d{4}-\d{2}-\d{2}T[\d-]+Z\.db(\.partial|\.partial-journal|-journal)?$/;
+  let removed = 0;
+  for (const f of files) {
+    const m = stamped.exec(f);
+    if (!m || m[1] !== dbName) continue;
+    const path = join(dir, f);
+    try {
+      const old = nowMs - statSync(path).mtimeMs > FRESH_WINDOW_MS;
+      const dead =
+        m[2]?.startsWith('.partial') ||
+        (m[2] === '-journal' && old && !files.has(f.slice(0, -'-journal'.length))) ||
+        (m[2] === undefined && old && !hasSqliteHeader(path));
+      if (!dead) continue;
+      unlinkSync(path);
+      if (m[2] === undefined) rmSync(`${path}-journal`, { force: true });
+      removed++;
+    } catch {
+      /* SWALLOW-OK: gone already, or not ours to delete; the next run looks again. */
+    }
+  }
+  return removed;
+}
+
 /**
  * Take a transactionally-consistent, integrity-VERIFIED snapshot of one database.
  *
@@ -149,24 +262,28 @@ export function backupDb(
   projectRoot: string,
   dbPath: string,
   nowMs: number = Date.now(),
-  home: string = homedir(),
+  home?: string,
 ): DbBackupInfo {
   if (!existsSync(dbPath)) {
     throw new DbBackupError(`cannot back up a database that does not exist: ${dbPath}`);
   }
-  const dir = projectBackupDir(projectRoot, home);
-  mkdirSync(dir, { recursive: true });
+  return withDbBackupLock(projectRoot, dbPath, () => writeBackup(projectRoot, dbPath, nowMs, home), home);
+}
 
+function writeBackup(projectRoot: string, dbPath: string, nowMs: number, home?: string): DbBackupInfo {
   const name = basename(dbPath, '.db');
-  const dest = join(dir, `${name}-${backupStamp(nowMs)}.db`);
+  const dest = join(projectBackupDir(projectRoot, home), `${name}-${backupStamp(nowMs)}.db`);
+  const partial = `${dest}.partial`;
+  sweepInterruptedBackups(projectRoot, name, nowMs, home);
 
   let src: Database.Database | null = null;
   try {
     src = openDatabase(dbPath, { readonly: true });
     // VACUUM INTO — SQLite's own consistent-snapshot primitive. Includes the WAL.
     // A `cp` here would silently drop un-checkpointed writes.
-    src.exec(`VACUUM INTO '${dest.replace(/'/g, "''")}'`);
+    src.exec(`VACUUM INTO '${partial.replace(/'/g, "''")}'`);
   } catch (err) {
+    discardPartial(partial);
     throw new DbBackupError(
       `VACUUM INTO failed for ${dbPath}: ${err instanceof Error ? err.message : String(err)}`,
     );
@@ -179,21 +296,28 @@ export function backupDb(
   }
 
   // RULE 5: verify the backup we just wrote. An unverified backup is a hope.
-  if (!integrityOk(dest)) {
-    try {
-      unlinkSync(dest);
-    } catch {
-      /* SWALLOW-OK: best-effort cleanup of a file we are about to raise about. */
-    }
+  if (!integrityOk(partial)) {
+    discardPartial(partial);
     throw new DbBackupError(
       `the backup of ${dbPath} FAILED its own integrity check and was deleted. ` +
         `A corrupt backup is worse than none — you only discover it when you need it.`,
     );
   }
 
+  renameSync(partial, dest);
   pruneDbBackups(projectRoot, name, DEFAULT_RETENTION, home);
   const st = statSync(dest);
   return { db: name, path: dest, bytes: st.size, mtimeMs: st.mtimeMs };
+}
+
+function discardPartial(partial: string): void {
+  for (const path of [partial, `${partial}-journal`]) {
+    try {
+      rmSync(path, { force: true });
+    } catch {
+      /* SWALLOW-OK: the caller is about to raise, and the next run sweeps it. */
+    }
+  }
 }
 
 /** Bounded retention: keep the newest `keep` snapshots of one database, delete the rest. */
@@ -201,7 +325,7 @@ export function pruneDbBackups(
   projectRoot: string,
   dbName: string,
   keep: number = DEFAULT_RETENTION,
-  home: string = homedir(),
+  home?: string,
 ): number {
   const mine = listDbBackups(projectRoot, home).filter((b) => b.db === dbName);
   let removed = 0;
@@ -232,7 +356,7 @@ export function restoreDb(
   backupPath: string,
   dbPath: string,
   nowMs: number = Date.now(),
-  home: string = homedir(),
+  home?: string,
 ): { restoredFrom: string; preservedOriginal: string | null } {
   if (!existsSync(backupPath)) {
     throw new DbBackupError(`backup not found: ${backupPath}`);
@@ -292,7 +416,7 @@ export function backupBeforeSchemaChange(
   dbPath: string,
   onError: (err: unknown) => void,
   nowMs: number = Date.now(),
-  home: string = homedir(),
+  home?: string,
 ): DbBackupInfo | null {
   try {
     if (!existsSync(dbPath)) return null; // a brand-new DB has nothing to lose

@@ -1464,20 +1464,35 @@ var init_timestamps = __esm({
 });
 
 // src/db-backup.ts
-import { existsSync as existsSync5, mkdirSync as mkdirSync5, readdirSync, statSync, unlinkSync, copyFileSync, rmSync as rmSync4 } from "fs";
-import { resolve as resolve3, join as join3, basename, dirname as dirname5 } from "path";
+import {
+  existsSync as existsSync5,
+  mkdirSync as mkdirSync5,
+  readdirSync,
+  statSync,
+  unlinkSync,
+  copyFileSync,
+  rmSync as rmSync4,
+  renameSync,
+  openSync as openSync2,
+  readSync,
+  closeSync as closeSync2
+} from "fs";
+import { resolve as resolve3, join as join3, basename, dirname as dirname5, isAbsolute } from "path";
 import { homedir as homedir3 } from "os";
-function dbBackupsRoot(home = homedir3()) {
-  return resolve3(home, ".massu", "db-backups");
+function dbBackupsRoot(home) {
+  const override = process.env.MASSU_DB_BACKUPS_DIR;
+  if (home === void 0 && override && isAbsolute(override)) return override;
+  const homeDir = home ?? homedir3();
+  return resolve3(homeDir, ".massu", "db-backups");
 }
-function projectBackupDir(projectRoot, home = homedir3()) {
+function projectBackupDir(projectRoot, home) {
   const slug = basename(projectRoot).replace(/[^A-Za-z0-9._-]/g, "_") || "project";
   return join3(dbBackupsRoot(home), slug);
 }
 function backupStamp(nowMs) {
   return new Date(nowMs).toISOString().replace(/[:.]/g, "-");
 }
-function listDbBackups(projectRoot, home = homedir3()) {
+function listDbBackups(projectRoot, home) {
   const dir = projectBackupDir(projectRoot, home);
   if (!existsSync5(dir)) return [];
   const out = [];
@@ -1490,7 +1505,7 @@ function listDbBackups(projectRoot, home = homedir3()) {
   }
   return out.sort((a, b) => b.mtimeMs - a.mtimeMs);
 }
-function hasFreshDbBackup(projectRoot, dbPath, nowMs = Date.now(), home = homedir3()) {
+function hasFreshDbBackup(projectRoot, dbPath, nowMs = Date.now(), home) {
   const name = basename(dbPath, ".db");
   const backups = listDbBackups(projectRoot, home).filter((b) => b.db === name);
   if (backups.length === 0) return false;
@@ -1514,19 +1529,85 @@ function integrityOk(dbPath) {
     }
   }
 }
-function backupDb(projectRoot, dbPath, nowMs = Date.now(), home = homedir3()) {
+function withDbBackupLock(projectRoot, dbPath, fn, home) {
+  const dir = projectBackupDir(projectRoot, home);
+  const lockPath = join3(dir, `.${basename(dbPath, ".db")}.lock`);
+  if (heldLocks.has(lockPath)) return fn();
+  mkdirSync5(dir, { recursive: true });
+  const lock = takeLock(lockPath, dbPath);
+  heldLocks.add(lockPath);
+  try {
+    return fn();
+  } finally {
+    heldLocks.delete(lockPath);
+    lock.close();
+  }
+}
+function takeLock(lockPath, dbPath) {
+  let lock = null;
+  try {
+    lock = openDatabase2(lockPath);
+    lock.pragma("busy_timeout = 0");
+    lock.exec("BEGIN IMMEDIATE");
+    return lock;
+  } catch (err) {
+    lock?.close();
+    const message = err instanceof Error ? err.message : String(err);
+    if (/locked|busy/i.test(message)) {
+      throw new DbBackupBusyError(`another process is already backing up or upgrading ${dbPath}`);
+    }
+    throw new DbBackupError(`cannot lock ${lockPath}: ${message}`);
+  }
+}
+function hasSqliteHeader(path) {
+  const fd = openSync2(path, "r");
+  try {
+    const head = Buffer.alloc(16);
+    readSync(fd, head, 0, 16, 0);
+    return head.toString("latin1") === "SQLite format 3\0";
+  } finally {
+    closeSync2(fd);
+  }
+}
+function sweepInterruptedBackups(projectRoot, dbName, nowMs = Date.now(), home) {
+  const dir = projectBackupDir(projectRoot, home);
+  if (!existsSync5(dir)) return 0;
+  const files = new Set(readdirSync(dir));
+  const stamped = /^(.+)-\d{4}-\d{2}-\d{2}T[\d-]+Z\.db(\.partial|\.partial-journal|-journal)?$/;
+  let removed = 0;
+  for (const f of files) {
+    const m = stamped.exec(f);
+    if (!m || m[1] !== dbName) continue;
+    const path = join3(dir, f);
+    try {
+      const old = nowMs - statSync(path).mtimeMs > FRESH_WINDOW_MS;
+      const dead = m[2]?.startsWith(".partial") || m[2] === "-journal" && old && !files.has(f.slice(0, -"-journal".length)) || m[2] === void 0 && old && !hasSqliteHeader(path);
+      if (!dead) continue;
+      unlinkSync(path);
+      if (m[2] === void 0) rmSync4(`${path}-journal`, { force: true });
+      removed++;
+    } catch {
+    }
+  }
+  return removed;
+}
+function backupDb(projectRoot, dbPath, nowMs = Date.now(), home) {
   if (!existsSync5(dbPath)) {
     throw new DbBackupError(`cannot back up a database that does not exist: ${dbPath}`);
   }
-  const dir = projectBackupDir(projectRoot, home);
-  mkdirSync5(dir, { recursive: true });
+  return withDbBackupLock(projectRoot, dbPath, () => writeBackup(projectRoot, dbPath, nowMs, home), home);
+}
+function writeBackup(projectRoot, dbPath, nowMs, home) {
   const name = basename(dbPath, ".db");
-  const dest = join3(dir, `${name}-${backupStamp(nowMs)}.db`);
+  const dest = join3(projectBackupDir(projectRoot, home), `${name}-${backupStamp(nowMs)}.db`);
+  const partial = `${dest}.partial`;
+  sweepInterruptedBackups(projectRoot, name, nowMs, home);
   let src = null;
   try {
     src = openDatabase2(dbPath, { readonly: true });
-    src.exec(`VACUUM INTO '${dest.replace(/'/g, "''")}'`);
+    src.exec(`VACUUM INTO '${partial.replace(/'/g, "''")}'`);
   } catch (err) {
+    discardPartial(partial);
     throw new DbBackupError(
       `VACUUM INTO failed for ${dbPath}: ${err instanceof Error ? err.message : String(err)}`
     );
@@ -1536,20 +1617,26 @@ function backupDb(projectRoot, dbPath, nowMs = Date.now(), home = homedir3()) {
     } catch {
     }
   }
-  if (!integrityOk(dest)) {
-    try {
-      unlinkSync(dest);
-    } catch {
-    }
+  if (!integrityOk(partial)) {
+    discardPartial(partial);
     throw new DbBackupError(
       `the backup of ${dbPath} FAILED its own integrity check and was deleted. A corrupt backup is worse than none \u2014 you only discover it when you need it.`
     );
   }
+  renameSync(partial, dest);
   pruneDbBackups(projectRoot, name, DEFAULT_RETENTION, home);
   const st = statSync(dest);
   return { db: name, path: dest, bytes: st.size, mtimeMs: st.mtimeMs };
 }
-function pruneDbBackups(projectRoot, dbName, keep = DEFAULT_RETENTION, home = homedir3()) {
+function discardPartial(partial) {
+  for (const path of [partial, `${partial}-journal`]) {
+    try {
+      rmSync4(path, { force: true });
+    } catch {
+    }
+  }
+}
+function pruneDbBackups(projectRoot, dbName, keep = DEFAULT_RETENTION, home) {
   const mine = listDbBackups(projectRoot, home).filter((b) => b.db === dbName);
   let removed = 0;
   for (const old of mine.slice(keep)) {
@@ -1561,7 +1648,7 @@ function pruneDbBackups(projectRoot, dbName, keep = DEFAULT_RETENTION, home = ho
   }
   return removed;
 }
-function backupBeforeSchemaChange(projectRoot, dbPath, onError, nowMs = Date.now(), home = homedir3()) {
+function backupBeforeSchemaChange(projectRoot, dbPath, onError, nowMs = Date.now(), home) {
   try {
     if (!existsSync5(dbPath)) return null;
     if (hasFreshDbBackup(projectRoot, dbPath, nowMs, home)) return null;
@@ -1571,7 +1658,7 @@ function backupBeforeSchemaChange(projectRoot, dbPath, onError, nowMs = Date.now
     return null;
   }
 }
-var DEFAULT_RETENTION, FRESH_WINDOW_MS, DbBackupError;
+var DEFAULT_RETENTION, FRESH_WINDOW_MS, DbBackupError, DbBackupBusyError, heldLocks;
 var init_db_backup = __esm({
   "src/db-backup.ts"() {
     "use strict";
@@ -1584,6 +1671,135 @@ var init_db_backup = __esm({
         this.name = "DbBackupError";
       }
     };
+    DbBackupBusyError = class extends DbBackupError {
+    };
+    heldLocks = /* @__PURE__ */ new Set();
+  }
+});
+
+// src/hooks/lib/hook-failure-signal.ts
+import { appendFileSync as appendFileSync2, mkdirSync as mkdirSync6, existsSync as existsSync6, renameSync as renameSync2, statSync as statSync2 } from "fs";
+import { join as join4, dirname as dirname6 } from "path";
+function resolveFailureLogPath() {
+  const explicit = process.env.MASSU_HOOK_FAILURE_LOG;
+  if (explicit) return explicit;
+  let dir = process.cwd();
+  for (let i = 0; i < 12; i++) {
+    if (existsSync6(join4(dir, ".massu")) || existsSync6(join4(dir, "massu.config.yaml"))) {
+      return join4(dir, ".massu", "hook-failures.jsonl");
+    }
+    const parent = dirname6(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return join4(process.cwd(), ".massu", "hook-failures.jsonl");
+}
+function moveFullLogAside(path) {
+  try {
+    if (statSync2(path).size >= MAX_FAILURE_LOG_BYTES) renameSync2(path, `${path}.1`);
+  } catch {
+  }
+}
+function recordHookFailure(hook, error, context) {
+  const record = {
+    hook,
+    error: error instanceof Error ? error.message : String(error),
+    stack: error instanceof Error ? error.stack?.split("\n").slice(0, 6).join("\n") : void 0,
+    context,
+    timestamp: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  let wroteSomething = false;
+  try {
+    const path = resolveFailureLogPath();
+    mkdirSync6(dirname6(path), { recursive: true });
+    moveFullLogAside(path);
+    appendFileSync2(path, JSON.stringify(record) + "\n", "utf-8");
+    wroteSomething = true;
+  } catch {
+  }
+  try {
+    process.stderr.write(
+      `[massu] HOOK FAILURE in ${hook}: ${record.error}
+[massu]   This is a bug in Massu, not in your code. See .massu/hook-failures.jsonl
+`
+    );
+    wroteSomething = true;
+  } catch {
+  }
+  try {
+    recordHookHealthRow(record);
+  } catch {
+  }
+  return wroteSomething;
+}
+function recordHookHealthRow(record) {
+  const { getMemoryDbToRecordFailure: getMemoryDbToRecordFailure2 } = (init_memory_db(), __toCommonJS(memory_db_exports));
+  const db = getMemoryDbToRecordFailure2();
+  try {
+    db.prepare(
+      `INSERT INTO hook_health (hook, error, context_json, occurred_at)
+       VALUES (?, ?, ?, ?)`
+    ).run(
+      record.hook,
+      record.error,
+      record.context ? JSON.stringify(record.context) : null,
+      record.timestamp
+    );
+  } finally {
+    db.close();
+  }
+}
+var MAX_FAILURE_LOG_BYTES;
+var init_hook_failure_signal = __esm({
+  "src/hooks/lib/hook-failure-signal.ts"() {
+    "use strict";
+    MAX_FAILURE_LOG_BYTES = 5 * 1024 * 1024;
+  }
+});
+
+// src/memory-upgrade.ts
+import { spawn } from "child_process";
+import { existsSync as existsSync7 } from "fs";
+import { dirname as dirname7, join as join5 } from "path";
+import { fileURLToPath } from "url";
+function mustNotUpgradeHere() {
+  return isServer || process.env.MASSU_HOOK_RUNTIME === "1";
+}
+function cliBundle(from) {
+  return [join5(from, "cli.js"), join5(from, "..", "cli.js")].find((p) => existsSync7(p));
+}
+function upgradeIsRunning(projectRoot, dbPath) {
+  try {
+    withDbBackupLock(projectRoot, dbPath, () => {
+    });
+    return false;
+  } catch (err) {
+    return err instanceof DbBackupBusyError;
+  }
+}
+function startMemoryUpgrade(projectRoot, dbPath, from = dirname7(fileURLToPath(import.meta.url))) {
+  if (started || upgradeIsRunning(projectRoot, dbPath)) return false;
+  try {
+    const cli = cliBundle(from);
+    if (!cli) throw new Error(`no cli.js beside or above ${from}`);
+    const env = { ...process.env };
+    delete env.MASSU_HOOK_RUNTIME;
+    spawn(process.execPath, [cli, "db", "migrate"], { cwd: projectRoot, env, detached: true, stdio: "ignore" }).on("error", (err) => recordHookFailure("memory-upgrade:spawn", err)).unref();
+    started = true;
+    return true;
+  } catch (err) {
+    recordHookFailure("memory-upgrade:spawn", err);
+    return false;
+  }
+}
+var isServer, started;
+var init_memory_upgrade = __esm({
+  "src/memory-upgrade.ts"() {
+    "use strict";
+    init_db_backup();
+    init_hook_failure_signal();
+    isServer = false;
+    started = false;
   }
 });
 
@@ -1683,77 +1899,6 @@ function ensureRuleCandidatesTable(db) {
 }
 var init_rule_candidate_store = __esm({
   "src/rule-candidate-store.ts"() {
-    "use strict";
-  }
-});
-
-// src/hooks/lib/hook-failure-signal.ts
-import { appendFileSync as appendFileSync2, mkdirSync as mkdirSync6, existsSync as existsSync6 } from "fs";
-import { join as join4, dirname as dirname6 } from "path";
-function resolveFailureLogPath() {
-  const explicit = process.env.MASSU_HOOK_FAILURE_LOG;
-  if (explicit) return explicit;
-  let dir = process.cwd();
-  for (let i = 0; i < 12; i++) {
-    if (existsSync6(join4(dir, ".massu")) || existsSync6(join4(dir, "massu.config.yaml"))) {
-      return join4(dir, ".massu", "hook-failures.jsonl");
-    }
-    const parent = dirname6(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return join4(process.cwd(), ".massu", "hook-failures.jsonl");
-}
-function recordHookFailure(hook, error, context) {
-  const record = {
-    hook,
-    error: error instanceof Error ? error.message : String(error),
-    stack: error instanceof Error ? error.stack?.split("\n").slice(0, 6).join("\n") : void 0,
-    context,
-    timestamp: (/* @__PURE__ */ new Date()).toISOString()
-  };
-  let wroteSomething = false;
-  try {
-    const path = resolveFailureLogPath();
-    mkdirSync6(dirname6(path), { recursive: true });
-    appendFileSync2(path, JSON.stringify(record) + "\n", "utf-8");
-    wroteSomething = true;
-  } catch {
-  }
-  try {
-    process.stderr.write(
-      `[massu] HOOK FAILURE in ${hook}: ${record.error}
-[massu]   This is a bug in Massu, not in your code. See .massu/hook-failures.jsonl
-`
-    );
-    wroteSomething = true;
-  } catch {
-  }
-  try {
-    recordHookHealthRow(record);
-  } catch {
-  }
-  return wroteSomething;
-}
-function recordHookHealthRow(record) {
-  const { getMemoryDb: getMemoryDb2 } = (init_memory_db(), __toCommonJS(memory_db_exports));
-  const db = getMemoryDb2();
-  try {
-    db.prepare(
-      `INSERT INTO hook_health (hook, error, context_json, occurred_at)
-       VALUES (?, ?, ?, ?)`
-    ).run(
-      record.hook,
-      record.error,
-      record.context ? JSON.stringify(record.context) : null,
-      record.timestamp
-    );
-  } finally {
-    db.close();
-  }
-}
-var init_hook_failure_signal = __esm({
-  "src/hooks/lib/hook-failure-signal.ts"() {
     "use strict";
   }
 });
@@ -1880,9 +2025,9 @@ var init_memory_embedder_tokenizer = __esm({
 });
 
 // src/memory-embedder.ts
-import { fileURLToPath } from "url";
-import { dirname as dirname7, join as join5 } from "path";
-import { existsSync as existsSync7 } from "fs";
+import { fileURLToPath as fileURLToPath2 } from "url";
+import { dirname as dirname8, join as join6 } from "path";
+import { existsSync as existsSync8 } from "fs";
 import { createRequire as createRequire3 } from "module";
 function getActiveEmbedModel() {
   return _activeModel;
@@ -1904,21 +2049,21 @@ function embeddingsDisabled() {
 }
 function resolveModelDir() {
   try {
-    let dir = dirname7(fileURLToPath(import.meta.url));
+    let dir = dirname8(fileURLToPath2(import.meta.url));
     let root = null;
     for (let i = 0; i < 8; i++) {
-      if (existsSync7(join5(dir, "package.json"))) {
+      if (existsSync8(join6(dir, "package.json"))) {
         root = dir;
         break;
       }
-      const parent = dirname7(dir);
+      const parent = dirname8(dir);
       if (parent === dir) break;
       dir = parent;
     }
     if (!root) return null;
     for (const rel of ["dist/embedder", "assets/embedder"]) {
-      const candidate = join5(root, rel);
-      if (existsSync7(join5(candidate, "model_quantized.onnx"))) return candidate;
+      const candidate = join6(root, rel);
+      if (existsSync8(join6(candidate, "model_quantized.onnx"))) return candidate;
     }
     return null;
   } catch {
@@ -1929,7 +2074,7 @@ function resolveWasmDir() {
   try {
     const req3 = createRequire3(import.meta.url);
     const main2 = req3.resolve(ORT_PKG);
-    return dirname7(main2);
+    return dirname8(main2);
   } catch {
     return null;
   }
@@ -1949,8 +2094,8 @@ async function getSession() {
       ort.env.wasm.proxy = false;
       ort.env.wasm.wasmPaths = wasmDir.endsWith("/") ? wasmDir : wasmDir + "/";
       _ortTensor = ort.Tensor;
-      const modelPath = join5(modelDir, "model_quantized.onnx");
-      const vocabPath = join5(modelDir, "vocab.txt");
+      const modelPath = join6(modelDir, "model_quantized.onnx");
+      const vocabPath = join6(modelDir, "vocab.txt");
       _vocab = loadVocab(vocabPath);
       const session = await ort.InferenceSession.create(modelPath, {
         executionProviders: ["wasm"],
@@ -2262,6 +2407,7 @@ __export(memory_db_exports, {
   getLastProcessedLine: () => getLastProcessedLine,
   getLatestSummaryRow: () => getLatestSummaryRow,
   getMemoryDb: () => getMemoryDb,
+  getMemoryDbToRecordFailure: () => getMemoryDbToRecordFailure,
   getMemoryMeta: () => getMemoryMeta,
   getObservabilityDbSize: () => getObservabilityDbSize,
   getRecentObservations: () => getRecentObservations,
@@ -2283,6 +2429,7 @@ __export(memory_db_exports, {
   migrateMemoryFilesFor4B: () => migrateMemoryFilesFor4B,
   migrateObservationEmbeddingChunks: () => migrateObservationEmbeddingChunks,
   migrateSharedMemoryFor5B: () => migrateSharedMemoryFor5B,
+  needsUpgrade: () => needsUpgrade,
   parsePlanProgress: () => parsePlanProgress,
   pruneOldConversationTurns: () => pruneOldConversationTurns,
   pruneOldObservations: () => pruneOldObservations,
@@ -2305,7 +2452,7 @@ __export(memory_db_exports, {
 });
 import { randomUUID } from "crypto";
 import { basename as basename2 } from "path";
-import { existsSync as existsSync8 } from "fs";
+import { existsSync as existsSync9 } from "fs";
 function sanitizeFts5Query(raw) {
   const trimmed = raw.trim();
   if (!trimmed) return '""';
@@ -2321,23 +2468,57 @@ function sanitizeFts5QueryOr(raw) {
 }
 function getMemoryDb() {
   const dbPath = getResolvedPaths().memoryDbPath;
-  const preExisting = existsSync8(dbPath);
+  const preExisting = existsSync9(dbPath);
+  const db = openMemoryFile(dbPath);
+  if (preExisting && needsUpgrade(db)) {
+    if (mustNotUpgradeHere()) startMemoryUpgrade(getProjectRoot(), dbPath);
+    else upgradeMemoryDb(db, dbPath);
+    return db;
+  }
+  initMemorySchema(db);
+  return db;
+}
+function getMemoryDbToRecordFailure() {
+  const db = openMemoryFile(getResolvedPaths().memoryDbPath);
+  if (!holdsMemory(db)) initMemorySchema(db);
+  return db;
+}
+function openMemoryFile(dbPath) {
   const db = openDatabase2(dbPath);
   db.pragma("journal_mode = WAL");
   db.pragma("foreign_keys = ON");
-  const onDisk = db.pragma("user_version", { simple: true });
-  if (preExisting && onDisk !== MEMORY_SCHEMA_VERSION) {
+  return db;
+}
+function holdsMemory(db) {
+  return db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sessions'").get() !== void 0;
+}
+function needsUpgrade(db) {
+  return memorySchemaVersionOf(db) < MEMORY_SCHEMA_VERSION && holdsMemory(db);
+}
+function memorySchemaVersionOf(db) {
+  return db.pragma("user_version", { simple: true });
+}
+function upgradeMemoryDb(db, dbPath) {
+  let entered = false;
+  const upgrade = () => {
+    entered = true;
+    if (!needsUpgrade(db)) return;
+    const onDisk = memorySchemaVersionOf(db);
     backupBeforeSchemaChange(
       getProjectRoot(),
       dbPath,
       (err) => recordHookFailure("memory-db:pre-ddl-backup", err, { dbPath, onDisk })
     );
+    initMemorySchema(db);
+  };
+  try {
+    withDbBackupLock(getProjectRoot(), dbPath, upgrade);
+  } catch (err) {
+    if (err instanceof DbBackupBusyError) return;
+    if (entered) throw err;
+    recordHookFailure("memory-db:upgrade-lock", err, { dbPath });
+    upgrade();
   }
-  initMemorySchema(db);
-  if (onDisk !== MEMORY_SCHEMA_VERSION) {
-    db.pragma(`user_version = ${MEMORY_SCHEMA_VERSION}`);
-  }
-  return db;
 }
 function pruneToolCostEvents(db) {
   const result = db.prepare(
@@ -2518,6 +2699,13 @@ function migrateAuditLogCheckExtension(db) {
   }
 }
 function initMemorySchema(db) {
+  if (memorySchemaVersionOf(db) > MEMORY_SCHEMA_VERSION) return;
+  createMemorySchema(db);
+  if (memorySchemaVersionOf(db) < MEMORY_SCHEMA_VERSION) {
+    db.pragma(`user_version = ${MEMORY_SCHEMA_VERSION}`);
+  }
+}
+function createMemorySchema(db) {
   db.exec(`
     -- Sessions table (linked to Claude Code session IDs)
     CREATE TABLE IF NOT EXISTS sessions (
@@ -4237,6 +4425,7 @@ var init_memory_db = __esm({
     init_memory_vector();
     init_timestamps();
     init_db_backup();
+    init_memory_upgrade();
     init_rule_delivery();
     init_rule_candidate_store();
     init_hook_failure_signal();
@@ -4271,7 +4460,7 @@ var init_memory_db = __esm({
 
 // src/memory-authorship.ts
 import { createHmac, randomBytes, timingSafeEqual } from "crypto";
-import { readFileSync as readFileSync6, writeFileSync as writeFileSync3, existsSync as existsSync9, mkdirSync as mkdirSync7, chmodSync as chmodSync3, statSync as statSync2 } from "fs";
+import { readFileSync as readFileSync6, writeFileSync as writeFileSync3, existsSync as existsSync10, mkdirSync as mkdirSync7, chmodSync as chmodSync3, statSync as statSync3 } from "fs";
 import { homedir as homedir4 } from "os";
 import { resolve as resolve5 } from "path";
 function renderKeyPath(home = homedir4()) {
@@ -4280,7 +4469,7 @@ function renderKeyPath(home = homedir4()) {
 function readRenderKey(home = homedir4()) {
   const p = renderKeyPath(home);
   try {
-    if (!existsSync9(p)) return void 0;
+    if (!existsSync10(p)) return void 0;
     const raw = readFileSync6(p);
     if (raw.length !== 32) return void 0;
     return raw;
@@ -4350,19 +4539,19 @@ var init_memory_authorship = __esm({
 // src/lib/safe-write.ts
 import {
   writeFileSync as writeFileSync4,
-  renameSync,
-  openSync as openSync2,
+  renameSync as renameSync3,
+  openSync as openSync3,
   fsyncSync as fsyncSync2,
-  closeSync as closeSync2,
-  existsSync as existsSync10,
+  closeSync as closeSync3,
+  existsSync as existsSync11,
   realpathSync,
   unlinkSync as unlinkSync2,
   accessSync as accessSync2,
-  statSync as statSync3,
+  statSync as statSync4,
   chmodSync as chmodSync4,
   constants
 } from "fs";
-import { dirname as dirname8, resolve as resolve6, relative, isAbsolute, basename as basename3, sep } from "path";
+import { dirname as dirname9, resolve as resolve6, relative, isAbsolute as isAbsolute2, basename as basename3, sep } from "path";
 import { createHash as createHash2 } from "crypto";
 function assertContainedIn(rootDir, candidate, opts = {}) {
   if (candidate.includes("\0")) {
@@ -4399,10 +4588,10 @@ function isContainedIn(rootDir, candidate, opts = {}) {
   const abs = resolve6(root, candidate);
   const rel = relative(root, abs);
   if (rel === "" && !opts.allowRoot) return false;
-  if (rel.startsWith("..") || isAbsolute(rel)) return false;
+  if (rel.startsWith("..") || isAbsolute2(rel)) return false;
   let probe = abs;
-  while (!existsSync10(probe) && probe.length > 1) {
-    const parent = dirname8(probe);
+  while (!existsSync11(probe) && probe.length > 1) {
+    const parent = dirname9(probe);
     if (parent === probe) break;
     probe = parent;
   }
@@ -4416,34 +4605,34 @@ function isContainedIn(rootDir, candidate, opts = {}) {
   }
   const realRel = relative(realRoot, realProbe);
   if (realRel === "") return true;
-  return !realRel.startsWith("..") && !isAbsolute(realRel);
+  return !realRel.startsWith("..") && !isAbsolute2(realRel);
 }
 function atomicWriteFileSync(destPath, contents) {
-  const dir = dirname8(destPath);
+  const dir = dirname9(destPath);
   const tmp = resolve6(dir, `.${basename3(destPath)}.massu-tmp-${process.pid}`);
   let destMode;
-  if (existsSync10(destPath)) {
+  if (existsSync11(destPath)) {
     accessSync2(destPath, constants.W_OK);
-    destMode = statSync3(destPath).mode & 511;
+    destMode = statSync4(destPath).mode & 511;
   }
   let fd;
   try {
     writeFileSync4(tmp, contents, "utf-8");
     if (destMode !== void 0) chmodSync4(tmp, destMode);
-    fd = openSync2(tmp, "r+");
+    fd = openSync3(tmp, "r+");
     fsyncSync2(fd);
-    closeSync2(fd);
+    closeSync3(fd);
     fd = void 0;
-    renameSync(tmp, destPath);
+    renameSync3(tmp, destPath);
   } catch (err) {
     if (fd !== void 0) {
       try {
-        closeSync2(fd);
+        closeSync3(fd);
       } catch {
       }
     }
     try {
-      if (existsSync10(tmp)) unlinkSync2(tmp);
+      if (existsSync11(tmp)) unlinkSync2(tmp);
     } catch {
     }
     throw err;
@@ -4521,8 +4710,8 @@ var init_safe_write = __esm({
 });
 
 // src/memory-index-region.ts
-import { readFileSync as readFileSync7, existsSync as existsSync11 } from "fs";
-import { dirname as dirname9, join as join6 } from "path";
+import { readFileSync as readFileSync7, existsSync as existsSync12 } from "fs";
+import { dirname as dirname10, join as join7 } from "path";
 function parseRegion(content) {
   const begins = countOccurrences(content, BEGIN_SENTINEL);
   const ends = countOccurrences(content, END_SENTINEL);
@@ -4608,7 +4797,7 @@ function assertOutsideRegionUnchanged(pre, post) {
   }
 }
 function memoryIndexLockPath(memoryDir) {
-  return join6(dirname9(memoryDir), ".massu-memory-index.lock");
+  return join7(dirname10(memoryDir), ".massu-memory-index.lock");
 }
 function withMemoryIndexLock(memoryDir, fn) {
   return withFileLockSync(memoryIndexLockPath(memoryDir), fn, {
@@ -4620,7 +4809,7 @@ function withMemoryIndexLock(memoryDir, fn) {
   });
 }
 function readMemoryIndex(indexPath) {
-  if (!existsSync11(indexPath)) return void 0;
+  if (!existsSync12(indexPath)) return void 0;
   try {
     return readFileSync7(indexPath, "utf8");
   } catch {
@@ -4671,11 +4860,11 @@ var init_memory_origin = __esm({
 });
 
 // src/rule-candidate-snapshot.ts
-import { existsSync as existsSync12, readFileSync as readFileSync8, writeFileSync as writeFileSync5, unlinkSync as unlinkSync3 } from "fs";
+import { existsSync as existsSync13, readFileSync as readFileSync8, writeFileSync as writeFileSync5, unlinkSync as unlinkSync3 } from "fs";
 function takeSnapshots(paths) {
   const out = /* @__PURE__ */ new Map();
   for (const p of paths) {
-    if (existsSync12(p)) out.set(p, readFileSync8(p, "utf-8"));
+    if (existsSync13(p)) out.set(p, readFileSync8(p, "utf-8"));
     else out.set(p, null);
   }
   return out;
@@ -4685,7 +4874,7 @@ function restoreSnapshots(snapshot) {
   for (const [path, content] of snapshot) {
     try {
       if (content === null) {
-        if (existsSync12(path)) unlinkSync3(path);
+        if (existsSync13(path)) unlinkSync3(path);
       } else {
         writeFileSync5(path, content, "utf-8");
       }
@@ -4702,8 +4891,8 @@ var init_rule_candidate_snapshot = __esm({
 });
 
 // src/memory-file-ingest.ts
-import { readFileSync as readFileSync10, existsSync as existsSync14, readdirSync as readdirSync2 } from "fs";
-import { join as join8 } from "path";
+import { readFileSync as readFileSync10, existsSync as existsSync15, readdirSync as readdirSync2 } from "fs";
+import { join as join9 } from "path";
 import { parse as parseYaml2 } from "yaml";
 import { basename as pathBasename } from "path";
 import { createHash as createHash3 } from "crypto";
@@ -4809,7 +4998,7 @@ function upsertMemoryFileMirror(db, f) {
   return "inserted";
 }
 function ingestMemoryFile(db, sessionId, filePath) {
-  if (!existsSync14(filePath)) return "skipped";
+  if (!existsSync15(filePath)) return "skipped";
   const content = readFileSync10(filePath, "utf-8");
   if (Buffer.byteLength(content, "utf-8") > MAX_MEMORY_FILE_BYTES) {
     process.stderr.write(
@@ -4880,21 +5069,21 @@ ${body}` : body;
 }
 function backfillMemoryFiles(db, memoryDir, sessionId) {
   const stats = { inserted: 0, updated: 0, skipped: 0, total: 0 };
-  if (!existsSync14(memoryDir)) return stats;
+  if (!existsSync15(memoryDir)) return stats;
   const files = readdirSync2(memoryDir).filter(
     (f) => f.endsWith(".md") && f !== "MEMORY.md"
   );
   stats.total = files.length;
   const sid = sessionId ?? `backfill-${Date.now()}`;
   for (const file of files) {
-    const result = ingestMemoryFile(db, sid, join8(memoryDir, file));
+    const result = ingestMemoryFile(db, sid, join9(memoryDir, file));
     stats[result]++;
   }
   return stats;
 }
 function reconcileMemoryFileObservations(db, memoryDir, sessionId) {
   try {
-    if (!existsSync14(memoryDir)) return 0;
+    if (!existsSync15(memoryDir)) return 0;
     let entries;
     try {
       entries = readdirSync2(memoryDir);
@@ -4906,7 +5095,7 @@ function reconcileMemoryFileObservations(db, memoryDir, sessionId) {
     for (const file of files) {
       liveNames.add(stripMdExtension(file));
       try {
-        const content = readFileSync10(join8(memoryDir, file), "utf-8");
+        const content = readFileSync10(join9(memoryDir, file), "utf-8");
         const fm = readMemoryFileFrontmatter(content);
         if (fm && typeof fm.name === "string" && fm.name) liveNames.add(fm.name);
       } catch {
@@ -5249,7 +5438,7 @@ __export(knowledge_indexer_exports, {
   parseVRTable: () => parseVRTable
 });
 import { createHash as createHash5 } from "crypto";
-import { readFileSync as readFileSync13, readdirSync as readdirSync3, statSync as statSync4, existsSync as existsSync17 } from "fs";
+import { readFileSync as readFileSync13, readdirSync as readdirSync3, statSync as statSync5, existsSync as existsSync18 } from "fs";
 import { resolve as resolve7, relative as relative2, basename as basename4, extname } from "path";
 function getKnowledgePaths() {
   const resolved = getResolvedPaths();
@@ -5560,11 +5749,11 @@ function indexAllKnowledge(db) {
     files.push(...memFiles);
   } catch {
   }
-  if (existsSync17(paths.plansDir)) {
+  if (existsSync18(paths.plansDir)) {
     const planFiles = discoverMarkdownFiles(paths.plansDir);
     files.push(...planFiles);
   }
-  if (existsSync17(paths.docsDir)) {
+  if (existsSync18(paths.docsDir)) {
     const excludePatterns = getConfig().conventions?.excludePatterns ?? ["/ARCHIVE/", "/SESSION-HISTORY/"];
     const docsFiles = discoverMarkdownFiles(paths.docsDir).filter((f) => !f.includes("/plans/") && !excludePatterns.some((p) => f.includes(p)));
     files.push(...docsFiles);
@@ -5607,7 +5796,7 @@ function indexAllKnowledge(db) {
     } catch {
     }
     for (const filePath of files) {
-      if (!existsSync17(filePath)) continue;
+      if (!existsSync18(filePath)) continue;
       const content = readFileSync13(filePath, "utf-8");
       const hash = hashContent(content);
       const relPath = filePath.startsWith(paths.claudeDir) ? relative2(paths.claudeDir, filePath) : filePath.startsWith(paths.plansDir) ? "plans/" + relative2(paths.plansDir, filePath) : filePath.startsWith(paths.docsDir) ? "docs/" + relative2(paths.docsDir, filePath) : filePath.startsWith(paths.memoryDir) ? `memory/${relative2(paths.memoryDir, filePath)}` : basename4(filePath);
@@ -5744,17 +5933,17 @@ function isKnowledgeStale(db) {
     files.push(...discoverMarkdownFiles(paths.memoryDir));
   } catch {
   }
-  if (existsSync17(paths.plansDir)) {
+  if (existsSync18(paths.plansDir)) {
     files.push(...discoverMarkdownFiles(paths.plansDir));
   }
-  if (existsSync17(paths.docsDir)) {
+  if (existsSync18(paths.docsDir)) {
     const excludePatterns = getConfig().conventions?.excludePatterns ?? ["/ARCHIVE/", "/SESSION-HISTORY/"];
     const docsFiles = discoverMarkdownFiles(paths.docsDir).filter((f) => !f.includes("/plans/") && !excludePatterns.some((p) => f.includes(p)));
     files.push(...docsFiles);
   }
   for (const filePath of files) {
     try {
-      const stat = statSync4(filePath);
+      const stat = statSync5(filePath);
       if (stat.mtimeMs > lastIndexTime) return true;
     } catch {
       continue;
@@ -5840,15 +6029,15 @@ var init_memory_render_path = __esm({
 });
 
 // src/memory-tombstones.ts
-import { readFileSync as readFileSync14, appendFileSync as appendFileSync3, existsSync as existsSync18 } from "fs";
-import { join as join11 } from "path";
+import { readFileSync as readFileSync14, appendFileSync as appendFileSync3, existsSync as existsSync19 } from "fs";
+import { join as join12 } from "path";
 function tombstoneLedgerPath(memoryDir) {
-  return join11(memoryDir, TOMBSTONE_LEDGER);
+  return join12(memoryDir, TOMBSTONE_LEDGER);
 }
 function readTombstones(memoryDir) {
   const out = /* @__PURE__ */ new Map();
   const p = tombstoneLedgerPath(memoryDir);
-  if (!existsSync18(p)) return out;
+  if (!existsSync19(p)) return out;
   let raw;
   try {
     raw = readFileSync14(p, "utf8");
@@ -5921,13 +6110,13 @@ import {
   readdirSync as readdirSync4,
   mkdirSync as mkdirSync11,
   copyFileSync as copyFileSync2,
-  statSync as statSync5,
-  existsSync as existsSync19,
+  statSync as statSync6,
+  existsSync as existsSync20,
   rmSync as rmSync5,
   readFileSync as readFileSync15
 } from "fs";
 import { homedir as homedir10 } from "os";
-import { join as join12, resolve as resolve8 } from "path";
+import { join as join13, resolve as resolve8 } from "path";
 function backupsRoot(home = homedir10()) {
   return resolve8(home, ".massu", "memory-backups");
 }
@@ -5935,12 +6124,12 @@ function backupStamp2(nowMs) {
   return new Date(nowMs).toISOString().replace(/:/g, "-");
 }
 function newestMtimeMs(dir) {
-  if (!existsSync19(dir)) return 0;
+  if (!existsSync20(dir)) return 0;
   let newest = 0;
   for (const entry of readdirSync4(dir)) {
-    const p = join12(dir, entry);
+    const p = join13(dir, entry);
     try {
-      const st = statSync5(p);
+      const st = statSync6(p);
       if (st.isFile() && st.mtimeMs > newest) newest = st.mtimeMs;
     } catch {
       continue;
@@ -5950,12 +6139,12 @@ function newestMtimeMs(dir) {
 }
 function listBackups(home = homedir10()) {
   const root = backupsRoot(home);
-  if (!existsSync19(root)) return [];
+  if (!existsSync20(root)) return [];
   const out = [];
   for (const stamp of readdirSync4(root)) {
-    const dir = join12(root, stamp);
+    const dir = join13(root, stamp);
     try {
-      const st = statSync5(dir);
+      const st = statSync6(dir);
       if (!st.isDirectory()) continue;
       out.push({ stamp, dir, createdMs: st.mtimeMs });
     } catch {
@@ -5971,21 +6160,21 @@ function hasFreshBackup(memoryDir, home = homedir10()) {
   return backups[0].createdMs >= newestChange;
 }
 function takeBackup(memoryDir, nowMs, home = homedir10(), retention = DEFAULT_RETENTION2) {
-  if (!existsSync19(memoryDir)) {
+  if (!existsSync20(memoryDir)) {
     throw new BackupError(`memory directory does not exist: ${memoryDir}`);
   }
   const stamp = backupStamp2(nowMs);
-  const dir = join12(backupsRoot(home), stamp);
+  const dir = join13(backupsRoot(home), stamp);
   try {
     mkdirSync11(dir, { recursive: true, mode: 448 });
     for (const entry of readdirSync4(memoryDir)) {
-      const srcPath = join12(memoryDir, entry);
+      const srcPath = join13(memoryDir, entry);
       try {
-        if (!statSync5(srcPath).isFile()) continue;
+        if (!statSync6(srcPath).isFile()) continue;
       } catch {
         continue;
       }
-      copyFileSync2(srcPath, join12(dir, entry));
+      copyFileSync2(srcPath, join13(dir, entry));
     }
   } catch (err) {
     throw new BackupError(`backup failed: ${err.message}`);
@@ -6051,8 +6240,8 @@ __export(memory_renderer_exports, {
   renderMemoryFiles: () => renderMemoryFiles,
   stripFrontmatter: () => stripFrontmatter
 });
-import { existsSync as existsSync20, readFileSync as readFileSync16 } from "fs";
-import { join as join13 } from "path";
+import { existsSync as existsSync21, readFileSync as readFileSync16 } from "fs";
+import { join as join14 } from "path";
 import { homedir as homedir11 } from "os";
 import { createHash as createHash6 } from "crypto";
 function renderMemoryFiles(db, candidates, opts) {
@@ -6066,7 +6255,7 @@ function renderMemoryFiles(db, candidates, opts) {
   const audit = opts.audit ?? (() => {
   });
   const { memoryDir } = opts;
-  if (!existsSync20(memoryDir)) {
+  if (!existsSync21(memoryDir)) {
     return EMPTY("no_memory_dir", candidates.length);
   }
   try {
@@ -6137,7 +6326,7 @@ function renderLocked(db, candidates, o) {
       refusals.push({ name: c.name, reason: "tombstoned" });
       continue;
     }
-    if (existsSync20(absPath)) {
+    if (existsSync21(absPath)) {
       const existing = readFileSync16(absPath, "utf8");
       const fm = readMemoryFileFrontmatter(existing);
       const storeRow = db.prepare(
@@ -6214,7 +6403,7 @@ function renderLocked(db, candidates, o) {
       return EMPTY("backup_failed", candidates.length);
     }
   }
-  const indexPath = o.indexPath ?? join13(memoryDir, "MEMORY.md");
+  const indexPath = o.indexPath ?? join14(memoryDir, "MEMORY.md");
   const targets = [...planned.map((p) => p.absPath), indexPath];
   const snapshot = takeSnapshots(targets);
   let bytesWritten = 0;
@@ -6627,15 +6816,15 @@ var init_manifest_registry = __esm({
 });
 
 // src/detect/package-detector.ts
-import { readFileSync as readFileSync17, existsSync as existsSync21, statSync as statSync6, lstatSync, readdirSync as readdirSync5 } from "fs";
-import { join as join14, relative as relative3 } from "path";
+import { readFileSync as readFileSync17, existsSync as existsSync22, statSync as statSync7, lstatSync, readdirSync as readdirSync5 } from "fs";
+import { join as join15, relative as relative3 } from "path";
 import { parse as parseToml } from "smol-toml";
 function safeRead(path) {
   try {
-    if (!existsSync21(path)) return null;
+    if (!existsSync22(path)) return null;
     const ls = lstatSync(path);
     if (ls.isSymbolicLink()) return null;
-    const st = statSync6(path);
+    const st = statSync7(path);
     if (!st.isFile()) return null;
     return readFileSync17(path, "utf-8");
   } catch {
@@ -6668,7 +6857,7 @@ function parsePackageJson(path, directory, root, warnings) {
   const peer = Object.keys(
     pkg.peerDependencies ?? {}
   );
-  const hasTs = deps.includes("typescript") || devDeps.includes("typescript") || existsSync21(join14(directory, "tsconfig.json"));
+  const hasTs = deps.includes("typescript") || devDeps.includes("typescript") || existsSync22(join15(directory, "tsconfig.json"));
   const language = hasTs ? "typescript" : "javascript";
   const scripts = Object.keys(
     pkg.scripts ?? {}
@@ -7094,8 +7283,8 @@ function detectManifestsInDir(dir, root, warnings) {
   let dirEntries = null;
   for (const entry of getManifestRegistry2()) {
     if (!entry.pattern.startsWith("*")) {
-      const path = join14(dir, entry.pattern);
-      if (!existsSync21(path)) continue;
+      const path = join15(dir, entry.pattern);
+      if (!existsSync22(path)) continue;
       const m = entry.parse(path, dir, root, warnings);
       if (m !== null) out.push(m);
     } else {
@@ -7108,8 +7297,8 @@ function detectManifestsInDir(dir, root, warnings) {
       }
       for (const fname of dirEntries) {
         if (!matchManifestPattern2(fname, entry.pattern)) continue;
-        const path = join14(dir, fname);
-        if (!existsSync21(path)) continue;
+        const path = join15(dir, fname);
+        if (!existsSync22(path)) continue;
         const m = entry.parse(path, dir, root, warnings);
         if (m !== null) out.push(m);
       }
@@ -7119,7 +7308,7 @@ function detectManifestsInDir(dir, root, warnings) {
 }
 function listSubdirs(dir) {
   try {
-    return readdirSync5(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && !IGNORED_DIRS.has(e.name)).map((e) => join14(dir, e.name));
+    return readdirSync5(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && !IGNORED_DIRS.has(e.name)).map((e) => join15(dir, e.name));
   } catch {
     return [];
   }
@@ -7129,8 +7318,8 @@ function detectPackageManifests(projectRoot) {
   const manifests = [];
   manifests.push(...detectManifestsInDir(projectRoot, projectRoot, warnings));
   for (const ws of WORKSPACE_DIRS) {
-    const wsRoot = join14(projectRoot, ws);
-    if (!existsSync21(wsRoot)) continue;
+    const wsRoot = join15(projectRoot, ws);
+    if (!existsSync22(wsRoot)) continue;
     for (const sub of listSubdirs(wsRoot)) {
       manifests.push(...detectManifestsInDir(sub, projectRoot, warnings));
       for (const sub2 of listSubdirs(sub)) {
@@ -10805,7 +10994,7 @@ var require_pattern = __commonJS({
       const absolute = [];
       const relative5 = [];
       for (const pattern of patterns) {
-        if (isAbsolute2(pattern)) {
+        if (isAbsolute3(pattern)) {
           absolute.push(pattern);
         } else {
           relative5.push(pattern);
@@ -10814,10 +11003,10 @@ var require_pattern = __commonJS({
       return [absolute, relative5];
     }
     exports.partitionAbsoluteAndRelative = partitionAbsoluteAndRelative;
-    function isAbsolute2(pattern) {
+    function isAbsolute3(pattern) {
       return path.isAbsolute(pattern);
     }
-    exports.isAbsolute = isAbsolute2;
+    exports.isAbsolute = isAbsolute3;
   }
 });
 
@@ -11232,11 +11421,11 @@ var require_out = __commonJS({
       async.read(path, getSettings(optionsOrSettingsOrCallback), callback);
     }
     exports.stat = stat;
-    function statSync9(path, optionsOrSettings) {
+    function statSync10(path, optionsOrSettings) {
       const settings = getSettings(optionsOrSettings);
       return sync.read(path, settings);
     }
-    exports.statSync = statSync9;
+    exports.statSync = statSync10;
     function getSettings(settingsOrOptions = {}) {
       if (settingsOrOptions instanceof settings_1.default) {
         return settingsOrOptions;
@@ -13309,16 +13498,16 @@ var init_source_dir_detector = __esm({
 });
 
 // src/detect/monorepo-detector.ts
-import { readFileSync as readFileSync18, existsSync as existsSync22, statSync as statSync7, lstatSync as lstatSync2, readdirSync as readdirSync6 } from "fs";
-import { join as join15, relative as relative4 } from "path";
+import { readFileSync as readFileSync18, existsSync as existsSync23, statSync as statSync8, lstatSync as lstatSync2, readdirSync as readdirSync6 } from "fs";
+import { join as join16, relative as relative4 } from "path";
 import { parse as parseYaml3 } from "yaml";
 import { parse as parseToml2 } from "smol-toml";
 function safeReadText(path) {
   try {
-    if (!existsSync22(path)) return null;
+    if (!existsSync23(path)) return null;
     const ls = lstatSync2(path);
     if (ls.isSymbolicLink()) return null;
-    const st = statSync7(path);
+    const st = statSync8(path);
     if (!st.isFile()) return null;
     return readFileSync18(path, "utf-8");
   } catch {
@@ -13327,20 +13516,20 @@ function safeReadText(path) {
 }
 function firstManifestIn(dir) {
   for (const m of MANIFEST_PRIORITY) {
-    if (existsSync22(join15(dir, m))) return m;
+    if (existsSync23(join16(dir, m))) return m;
   }
   return null;
 }
 function manifestName(dir, manifest) {
   try {
     if (manifest === "package.json") {
-      const raw = safeReadText(join15(dir, "package.json"));
+      const raw = safeReadText(join16(dir, "package.json"));
       if (!raw) return null;
       const pkg = JSON.parse(raw);
       return typeof pkg.name === "string" ? pkg.name : null;
     }
     if (manifest === "pyproject.toml") {
-      const raw = safeReadText(join15(dir, "pyproject.toml"));
+      const raw = safeReadText(join16(dir, "pyproject.toml"));
       if (!raw) return null;
       const toml = parseToml2(raw);
       const project = toml.project;
@@ -13351,7 +13540,7 @@ function manifestName(dir, manifest) {
       return null;
     }
     if (manifest === "Cargo.toml") {
-      const raw = safeReadText(join15(dir, "Cargo.toml"));
+      const raw = safeReadText(join16(dir, "Cargo.toml"));
       if (!raw) return null;
       const toml = parseToml2(raw);
       const pkg = toml.package;
@@ -13359,7 +13548,7 @@ function manifestName(dir, manifest) {
       return null;
     }
     if (manifest === "go.mod") {
-      const raw = safeReadText(join15(dir, "go.mod"));
+      const raw = safeReadText(join16(dir, "go.mod"));
       if (!raw) return null;
       for (const line of raw.split(/\r?\n/)) {
         const trimmed = line.trim();
@@ -13383,7 +13572,7 @@ function pkgFromDir(root, dir) {
 }
 function listSubdirs2(dir) {
   try {
-    return readdirSync6(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && !IGNORED_DIRS2.has(e.name)).map((e) => join15(dir, e.name));
+    return readdirSync6(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && !IGNORED_DIRS2.has(e.name)).map((e) => join16(dir, e.name));
   } catch {
     return [];
   }
@@ -13391,8 +13580,8 @@ function listSubdirs2(dir) {
 function genericWorkspaces(root) {
   const out = [];
   for (const parent of CONVENTIONAL_WORKSPACE_PARENTS) {
-    const p = join15(root, parent);
-    if (!existsSync22(p)) continue;
+    const p = join16(root, parent);
+    if (!existsSync23(p)) continue;
     for (const sub of listSubdirs2(p)) {
       const pkg = pkgFromDir(root, sub);
       if (pkg) out.push(pkg);
@@ -13401,7 +13590,7 @@ function genericWorkspaces(root) {
   return out;
 }
 function detectYarnWorkspaces(root) {
-  const raw = safeReadText(join15(root, "package.json"));
+  const raw = safeReadText(join16(root, "package.json"));
   if (!raw) return null;
   let pkg;
   try {
@@ -13416,7 +13605,7 @@ function detectYarnWorkspaces(root) {
   return expandWorkspaceGlobs(root, globs);
 }
 function detectPnpmWorkspaces(root) {
-  const raw = safeReadText(join15(root, "pnpm-workspace.yaml"));
+  const raw = safeReadText(join16(root, "pnpm-workspace.yaml"));
   if (!raw) return null;
   try {
     const parsed = parseYaml3(raw);
@@ -13432,8 +13621,8 @@ function expandWorkspaceGlobs(root, globs) {
   for (const pattern of globs) {
     const parts = pattern.split("/");
     if (parts.length === 2 && (parts[1] === "*" || parts[1] === "**")) {
-      const parent = join15(root, parts[0]);
-      if (!existsSync22(parent)) continue;
+      const parent = join16(root, parts[0]);
+      if (!existsSync23(parent)) continue;
       for (const sub of listSubdirs2(parent)) {
         const pkg = pkgFromDir(root, sub);
         if (pkg && !seen.has(pkg.path)) {
@@ -13443,8 +13632,8 @@ function expandWorkspaceGlobs(root, globs) {
       }
       continue;
     }
-    const direct = join15(root, pattern);
-    if (existsSync22(direct)) {
+    const direct = join16(root, pattern);
+    if (existsSync23(direct)) {
       const pkg = pkgFromDir(root, direct);
       if (pkg && !seen.has(pkg.path)) {
         seen.add(pkg.path);
@@ -13455,16 +13644,16 @@ function expandWorkspaceGlobs(root, globs) {
   return out;
 }
 function hasTurbo(root) {
-  return existsSync22(join15(root, "turbo.json"));
+  return existsSync23(join16(root, "turbo.json"));
 }
 function hasNx(root) {
-  return existsSync22(join15(root, "nx.json"));
+  return existsSync23(join16(root, "nx.json"));
 }
 function hasLerna(root) {
-  return existsSync22(join15(root, "lerna.json"));
+  return existsSync23(join16(root, "lerna.json"));
 }
 function hasBazel(root) {
-  return existsSync22(join15(root, "WORKSPACE")) || existsSync22(join15(root, "WORKSPACE.bazel")) || existsSync22(join15(root, "MODULE.bazel"));
+  return existsSync23(join16(root, "WORKSPACE")) || existsSync23(join16(root, "WORKSPACE.bazel")) || existsSync23(join16(root, "MODULE.bazel"));
 }
 function detectMonorepo(projectRoot) {
   const nested = [];
@@ -13671,8 +13860,8 @@ var init_vr_command_map = __esm({
 });
 
 // src/detect/domain-inferrer.ts
-import { existsSync as existsSync23, readdirSync as readdirSync7 } from "fs";
-import { join as join16 } from "path";
+import { existsSync as existsSync24, readdirSync as readdirSync7 } from "fs";
+import { join as join17 } from "path";
 function titleCase(s) {
   if (!s) return s;
   return s.split(/[-_\s]+/).filter(Boolean).map((p) => p.charAt(0).toUpperCase() + p.slice(1)).join(" ");
@@ -13692,8 +13881,8 @@ function topLevelSrcSubdirs(root, sourceDirs) {
   const effective = sourceDirs.length > 0 ? sourceDirs : ["src"];
   const seen = /* @__PURE__ */ new Set();
   for (const rel of effective) {
-    const abs = join16(root, rel);
-    if (!existsSync23(abs)) continue;
+    const abs = join17(root, rel);
+    if (!existsSync24(abs)) continue;
     try {
       for (const e of readdirSync7(abs, { withFileTypes: true })) {
         if (!e.isDirectory()) continue;
@@ -13780,8 +13969,8 @@ var init_domain_inferrer = __esm({
 });
 
 // src/detect/regex-fallback.ts
-import { existsSync as existsSync24, readdirSync as readdirSync8, readFileSync as readFileSync19, statSync as statSync8 } from "fs";
-import { resolve as resolve9, join as join17, basename as basename5 } from "path";
+import { existsSync as existsSync25, readdirSync as readdirSync8, readFileSync as readFileSync19, statSync as statSync9 } from "fs";
+import { resolve as resolve9, join as join18, basename as basename5 } from "path";
 function introspectPython(detection, projectRoot) {
   const sourceDir = resolveSourceDir(detection, "python", projectRoot);
   if (!sourceDir) return null;
@@ -13948,9 +14137,9 @@ function resolveSourceDir(detection, lang, projectRoot) {
   if (list.length > 0) {
     const first = list[0];
     const abs = resolve9(projectRoot, first);
-    return existsSync24(abs) ? abs : null;
+    return existsSync25(abs) ? abs : null;
   }
-  return existsSync24(projectRoot) ? projectRoot : null;
+  return existsSync25(projectRoot) ? projectRoot : null;
 }
 function sampleFiles(dir, nameRegex, pathFilter) {
   const out = [];
@@ -13970,10 +14159,10 @@ function sampleFiles(dir, nameRegex, pathFilter) {
       if (entry === "__pycache__") continue;
       if (entry === "venv" || entry === ".venv") continue;
       if (entry === "dist" || entry === "build") continue;
-      const child = join17(path, entry);
+      const child = join18(path, entry);
       let st;
       try {
-        st = statSync8(child);
+        st = statSync9(child);
       } catch {
         continue;
       }
@@ -13993,7 +14182,7 @@ function sampleFiles(dir, nameRegex, pathFilter) {
 }
 function readSafe(path) {
   try {
-    const st = statSync8(path);
+    const st = statSync9(path);
     if (st.size > MAX_FILE_BYTES) return null;
     return readFileSync19(path, "utf-8");
   } catch {
@@ -14377,9 +14566,9 @@ var init_drift = __esm({
 init_memory_db();
 
 // src/team-rule-sync.ts
-import { existsSync as existsSync13, writeFileSync as writeFileSync6, unlinkSync as unlinkSync4, mkdirSync as mkdirSync8 } from "fs";
+import { existsSync as existsSync14, writeFileSync as writeFileSync6, unlinkSync as unlinkSync4, mkdirSync as mkdirSync8 } from "fs";
 import { homedir as homedir6 } from "os";
-import { join as join7, dirname as dirname10 } from "path";
+import { join as join8, dirname as dirname11 } from "path";
 
 // src/security/promotion-apply-mac.ts
 init_memory_authorship();
@@ -14776,7 +14965,7 @@ async function pullTeamPromotions(db, opts = {}) {
       result.revoked_handled += 1;
       continue;
     }
-    if (existsSync13(candidatePath) || alreadyApplied(db, p.prompt_hash)) {
+    if (existsSync14(candidatePath) || alreadyApplied(db, p.prompt_hash)) {
       result.skipped += 1;
       continue;
     }
@@ -14812,7 +15001,7 @@ function isValidWirePromotion(p) {
   return typeof r.prompt_hash === "string" && PROMPT_HASH_RE.test(r.prompt_hash) && typeof r.destination === "string" && typeof r.draft_text === "string" && typeof r.promoted_by === "string" && typeof r.promoted_at === "string";
 }
 function sidecarPath(projectRoot, promptHash) {
-  return join7(projectRoot, ".massu", "rule-candidates", `${promptHash}.json`);
+  return join8(projectRoot, ".massu", "rule-candidates", `${promptHash}.json`);
 }
 function alreadyApplied(db, promptHash) {
   try {
@@ -14826,7 +15015,7 @@ function alreadyApplied(db, promptHash) {
   }
 }
 function handleRevocation(db, projectRoot, candidatePath, promptHash) {
-  if (existsSync13(candidatePath)) {
+  if (existsSync14(candidatePath)) {
     try {
       unlinkSync4(candidatePath);
     } catch {
@@ -14879,8 +15068,8 @@ function materializeCandidate(db, projectRoot, candidatePath, p, orgId, home) {
     draft_text: p.draft_text,
     ...p.review_attestation !== void 0 ? { publisher_review_attestation: p.review_attestation } : {}
   };
-  const dir = dirname10(candidatePath);
-  if (!existsSync13(dir)) mkdirSync8(dir, { recursive: true });
+  const dir = dirname11(candidatePath);
+  if (!existsSync14(dir)) mkdirSync8(dir, { recursive: true });
   writeFileSync6(candidatePath, JSON.stringify(sidecar, null, 2), "utf-8");
   try {
     shareObservation(db, p.promoted_by, getProjectName(), "rule_promotion", promptText, {
@@ -14937,22 +15126,22 @@ init_memory_file_ingest();
 init_config();
 init_corrections_md();
 init_db_driver();
-import { readFileSync as readFileSync20, existsSync as existsSync25 } from "fs";
-import { dirname as dirname13, join as join18, resolve as resolve10 } from "path";
+import { readFileSync as readFileSync20, existsSync as existsSync26 } from "fs";
+import { dirname as dirname14, join as join19, resolve as resolve10 } from "path";
 import { parse as parseYaml4 } from "yaml";
 
 // src/capability-advisor.ts
 import { createHash as createHash4 } from "crypto";
-import { existsSync as existsSync15, mkdirSync as mkdirSync9, readFileSync as readFileSync11, writeFileSync as writeFileSync7 } from "fs";
+import { existsSync as existsSync16, mkdirSync as mkdirSync9, readFileSync as readFileSync11, writeFileSync as writeFileSync7 } from "fs";
 import { homedir as homedir7 } from "os";
-import { dirname as dirname11, join as join9 } from "path";
+import { dirname as dirname12, join as join10 } from "path";
 function advisorStatePath(home = homedir7()) {
-  return join9(home, ".massu", "advisor-state.json");
+  return join10(home, ".massu", "advisor-state.json");
 }
 function readAdvisorState(home) {
   try {
     const p = advisorStatePath(home);
-    if (!existsSync15(p)) return {};
+    if (!existsSync16(p)) return {};
     return JSON.parse(readFileSync11(p, "utf-8"));
   } catch {
     return {};
@@ -14961,7 +15150,7 @@ function readAdvisorState(home) {
 function writeAdvisorState(state, home) {
   try {
     const p = advisorStatePath(home);
-    mkdirSync9(dirname11(p), { recursive: true });
+    mkdirSync9(dirname12(p), { recursive: true });
     writeFileSync7(p, JSON.stringify(state, null, 2), { mode: 384 });
   } catch {
   }
@@ -15118,23 +15307,23 @@ import { homedir as homedir9 } from "os";
 // src/memory-repos-registry.ts
 import {
   chmodSync as chmodSync5,
-  existsSync as existsSync16,
+  existsSync as existsSync17,
   mkdirSync as mkdirSync10,
   readFileSync as readFileSync12,
   writeFileSync as writeFileSync8
 } from "fs";
 import { homedir as homedir8 } from "os";
-import { dirname as dirname12, join as join10 } from "path";
+import { dirname as dirname13, join as join11 } from "path";
 var REPOS_REGISTRY_VERSION = 1;
 function reposRegistryPath(home = homedir8()) {
-  return join10(home, ".massu", "repos.json");
+  return join11(home, ".massu", "repos.json");
 }
 function emptyRegistry() {
   return { version: REPOS_REGISTRY_VERSION, repos: [] };
 }
 function readReposRegistry(home = homedir8()) {
   const p = reposRegistryPath(home);
-  if (!existsSync16(p)) return emptyRegistry();
+  if (!existsSync17(p)) return emptyRegistry();
   try {
     const parsed = JSON.parse(readFileSync12(p, "utf-8"));
     if (!parsed || typeof parsed !== "object") return emptyRegistry();
@@ -15231,7 +15420,7 @@ init_hook_failure_signal();
 
 // src/hooks/lib/is-direct-invocation.ts
 init_safe_write();
-import { fileURLToPath as fileURLToPath2, pathToFileURL } from "url";
+import { fileURLToPath as fileURLToPath3, pathToFileURL } from "url";
 function isDirectInvocation(moduleUrl) {
   const entry = process.argv[1];
   if (!entry) return false;
@@ -15241,7 +15430,7 @@ function isDirectInvocation(moduleUrl) {
     return false;
   }
   try {
-    return isSameRealPath(fileURLToPath2(moduleUrl), entry);
+    return isSameRealPath(fileURLToPath3(moduleUrl), entry);
   } catch {
     return false;
   }
@@ -15281,14 +15470,14 @@ The massu cloud refused uploads from this project (HTTP ${r.status}: ${r.reason 
 }
 
 // src/hooks/session-start.ts
-import { spawn } from "child_process";
-import { fileURLToPath as fileURLToPath3 } from "url";
+import { spawn as spawn2 } from "child_process";
+import { fileURLToPath as fileURLToPath4 } from "url";
 function startRecallWarmUp() {
   if (process.env.MASSU_RECALL_WARMUP === "0") return false;
   try {
-    const recall = join18(dirname13(fileURLToPath3(import.meta.url)), "memory-recall.js");
-    if (!existsSync25(recall)) return false;
-    spawn(process.execPath, [recall, "--warm-cache"], { detached: true, stdio: "ignore" }).unref();
+    const recall = join19(dirname14(fileURLToPath4(import.meta.url)), "memory-recall.js");
+    if (!existsSync26(recall)) return false;
+    spawn2(process.execPath, [recall, "--warm-cache"], { detached: true, stdio: "ignore" }).unref();
     return true;
   } catch {
     return false;
@@ -15297,11 +15486,11 @@ function startRecallWarmUp() {
 var knowledgeReindexStarted = false;
 function startKnowledgeReindex(knowledgeDbPath) {
   if (process.env.MASSU_KNOWLEDGE_REINDEX === "0") return false;
-  if (!existsSync25(knowledgeDbPath)) return false;
+  if (!existsSync26(knowledgeDbPath)) return false;
   try {
-    const self = fileURLToPath3(import.meta.url);
+    const self = fileURLToPath4(import.meta.url);
     if (!self.endsWith(".js")) return false;
-    spawn(process.execPath, [self, "--reindex-knowledge"], { detached: true, stdio: "ignore" }).unref();
+    spawn2(process.execPath, [self, "--reindex-knowledge"], { detached: true, stdio: "ignore" }).unref();
     return true;
   } catch (err) {
     recordHookFailure("session-start:knowledge-reindex-spawn", err);
@@ -15506,7 +15695,7 @@ async function buildContext(db, sessionId, source, tokenBudget, taskId) {
   }
   try {
     const knowledgeDbPath = getResolvedPaths().knowledgeDbPath;
-    if (existsSync25(knowledgeDbPath)) {
+    if (existsSync26(knowledgeDbPath)) {
       const kdb = openDatabase2(knowledgeDbPath, { readonly: true, selfHeal: false });
       try {
         const stats = kdb.prepare(
@@ -15596,7 +15785,7 @@ async function buildDriftBanner() {
     if (process.env.MASSU_DRIFT_QUIET === "1") return "";
     if (watcherIsLiveAndFresh()) return "";
     const configPath = resolve10(process.cwd(), "massu.config.yaml");
-    if (!existsSync25(configPath)) return "";
+    if (!existsSync26(configPath)) return "";
     const content = readFileSync20(configPath, "utf-8");
     const parsed = parseYaml4(content);
     if (!parsed || typeof parsed !== "object") return "";
@@ -15641,7 +15830,7 @@ function getMemoryDir() {
 function loadCorrectionsPreventionRules() {
   try {
     const correctionsFile = correctionsPath(getResolvedPaths().memoryDir);
-    if (!existsSync25(correctionsFile)) return [];
+    if (!existsSync26(correctionsFile)) return [];
     return parseCorrectionRules(readFileSync20(correctionsFile, "utf-8"));
   } catch (_e) {
     return [];
@@ -15650,7 +15839,7 @@ function loadCorrectionsPreventionRules() {
 function readWatchStateRaw(cwd) {
   try {
     const path = resolve10(cwd, ".massu", "watch-state.json");
-    if (!existsSync25(path)) return null;
+    if (!existsSync26(path)) return null;
     const obj = JSON.parse(readFileSync20(path, "utf-8"));
     if (!obj || typeof obj !== "object") return null;
     return obj;

@@ -20,7 +20,11 @@ export default withHangDetection(defineConfig({
     setupFiles: ['src/__tests__/setup/hook-failure-isolation.ts'],
     // …and this asserts the PROPERTY itself — the real log is byte-identical across the whole
     // run — so a route the declaration above does not cover still fails the suite.
-    globalSetup: ['src/__tests__/setup/hook-log-untouched.ts'],
+    // `run-scratch-dir` owns the one temp directory those per-file logs go in, and removes it.
+    globalSetup: [
+      'src/__tests__/setup/hook-log-untouched.ts',
+      'src/__tests__/setup/run-scratch-dir.ts',
+    ],
     // Iter-6 fix: tests that call `process.chdir` (watch/, run-on-quiescent,
     // real-chokidar, config-paths, etc.) cannot share a process with other
     // tests that read `process.cwd()` — vitest's default thread pool shares

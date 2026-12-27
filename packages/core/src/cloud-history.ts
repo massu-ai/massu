@@ -18,7 +18,8 @@ import { buildCloudObservations, buildCloudSession } from './cloud-session.ts';
 import { defaultTranscriptFor, sessionLeaseKey, updateSessionCost } from './cost-reprice.ts';
 import { recordHookFailure } from './hooks/lib/hook-failure-signal.ts';
 import { getConfig } from './config.ts';
-import { getMemoryMeta, releaseMetaLease, settleUnsent, tryAcquireMetaLease, UNSENT_PREFIX } from './memory-db.ts';
+import { PRICING_VERSION } from './model-pricing.ts';
+import { getMemoryMeta, markUnsent, releaseMetaLease, settleUnsent, tryAcquireMetaLease, UNSENT_PREFIX } from './memory-db.ts';
 
 /** The server refuses a body over 1 MiB; leave room for the envelope. */
 const MAX_BATCH_BYTES = 700_000;
@@ -44,9 +45,12 @@ export interface HistoryResult {
   stopped?: string;
 }
 
-/** Price a session from its transcript, unless its own session-end run is doing so right now. */
+/** Price a session from its transcript. While another run holds the session it stays marked, so it is sent again with its new cost. */
 async function priceFrom(db: Database.Database, sid: string, transcript: string): Promise<void> {
-  if (!tryAcquireMetaLease(db, sessionLeaseKey(sid), 120)) return;
+  if (!tryAcquireMetaLease(db, sessionLeaseKey(sid), 120)) {
+    markUnsent(db, sid);
+    return;
+  }
   try {
     await updateSessionCost(db, sid, transcript);
   } catch (err) {
@@ -142,8 +146,10 @@ export async function uploadHistory(
       return out;
     }
     marks.set(sid, getMemoryMeta(db, UNSENT_PREFIX + sid));
-    const dated = db.prepare('SELECT 1 FROM session_cost_days WHERE session_id = ? LIMIT 1').get(sid);
-    const transcript = opts.which === 'all' && !dated ? find(sid) : null;
+    // Up to date: split per day, and priced under the current price list.
+    const priced = db.prepare(`SELECT 1 FROM session_cost_days d JOIN session_costs c ON c.session_id = d.session_id
+      WHERE d.session_id = ? AND c.pricing_version = ? LIMIT 1`).get(sid, PRICING_VERSION);
+    const transcript = opts.which === 'all' && !priced ? find(sid) : null;
     if (transcript && !opts.dryRun) await priceFrom(db, sid, transcript);
     const session = buildCloudSession(db, sid);
     const rows = buildCloudObservations(sid, db.prepare(

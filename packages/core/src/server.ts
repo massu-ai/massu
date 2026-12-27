@@ -15,12 +15,16 @@ import { readFileSync } from 'fs';
 import { resolve, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { getMemoryDb } from './memory-db.ts';
+import { markAsServer } from './memory-upgrade.ts';
 import { runMemoryRetention, describeRetention } from './memory-retention.ts';
 import { getCurrentTier } from './license.ts';
 import { createDispatcher } from './server-dispatch.ts';
 import { assertMemoryEngineHealthy, FatalStartupError } from './startup-health.ts';
 import { openDatabase, probeMemoryDbUsable, NATIVE_DB_REMEDY } from './db-driver.ts';
 import { getResolvedPaths } from './config.ts';
+
+// A client waits for this process to answer, so it must not stop to copy a large database.
+markAsServer();
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PKG_VERSION = (() => {

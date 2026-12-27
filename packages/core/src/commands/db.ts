@@ -21,6 +21,8 @@ import {
   DEFAULT_RETENTION,
 } from '../db-backup.ts';
 import { getProjectRoot, getResolvedPaths } from '../config.ts';
+import { getMemoryDb, needsUpgrade } from '../memory-db.ts';
+import { recordHookFailure } from '../hooks/lib/hook-failure-signal.ts';
 
 export interface CliResult {
   exitCode: number;
@@ -48,6 +50,8 @@ function usage(): void {
   process.stdout.write(
     `massu db — backup and restore Massu's databases\n\n` +
       `  massu db backup            snapshot every store (verified, keeps last ${DEFAULT_RETENTION})\n` +
+      `  massu db migrate           back up and upgrade the memory database now (Massu also\n` +
+      `                             does this by itself, in the background)\n` +
       `  massu db list              show the snapshots you have\n` +
       `  massu db restore <file>    restore a database from a snapshot\n` +
       `  massu db restore --latest <store>   restore a store from its newest snapshot\n\n` +
@@ -95,6 +99,34 @@ export async function handleDbSubcommand(args: string[]): Promise<CliResult> {
         (failed ? `${failed} FAILED — see above.\n` : `Every snapshot passed its own integrity check.\n`),
     );
     return { exitCode: failed > 0 ? 1 : 0 };
+  }
+
+  // ---- migrate ----
+  if (sub === 'migrate') {
+    // Opening it is the upgrade: getMemoryDb() backs up and changes the layout under a lock.
+    if (!existsSync(getResolvedPaths().memoryDbPath)) {
+      process.stdout.write('No memory database here yet, so there is nothing to upgrade.\n');
+      return { exitCode: 0 };
+    }
+    let db: ReturnType<typeof getMemoryDb>;
+    try {
+      db = getMemoryDb();
+    } catch (err) {
+      // A hook starts this with nobody reading its output, so leave a trace.
+      recordHookFailure('memory-upgrade:migrate', err);
+      throw err;
+    }
+    try {
+      const pending = needsUpgrade(db);
+      process.stdout.write(
+        pending
+          ? 'Another process is upgrading the memory database right now.\n'
+          : 'The memory database is up to date.\n',
+      );
+      return { exitCode: 0 };
+    } finally {
+      db.close();
+    }
   }
 
   // ---- list ----

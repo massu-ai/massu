@@ -21,7 +21,7 @@
  * G-1 reality gate (which asserts this file is EMPTY — a non-empty file fails the build).
  */
 
-import { appendFileSync, mkdirSync, existsSync } from 'fs';
+import { appendFileSync, mkdirSync, existsSync, renameSync, statSync } from 'fs';
 import { join, dirname } from 'path';
 
 export interface HookFailureRecord {
@@ -56,6 +56,17 @@ function resolveFailureLogPath(): string {
   return join(process.cwd(), '.massu', 'hook-failures.jsonl');
 }
 
+/** At this size the log becomes the one older copy (`.1`), so a failure that repeats cannot fill the disk. */
+export const MAX_FAILURE_LOG_BYTES = 5 * 1024 * 1024;
+
+function moveFullLogAside(path: string): void {
+  try {
+    if (statSync(path).size >= MAX_FAILURE_LOG_BYTES) renameSync(path, `${path}.1`);
+  } catch {
+    // No log yet, or it cannot be moved: the failure is still written.
+  }
+}
+
 /**
  * Record that a hook failed internally.
  *
@@ -83,6 +94,7 @@ export function recordHookFailure(
   try {
     const path = resolveFailureLogPath();
     mkdirSync(dirname(path), { recursive: true });
+    moveFullLogAside(path);
     appendFileSync(path, JSON.stringify(record) + '\n', 'utf-8');
     wroteSomething = true;
   } catch {
@@ -118,10 +130,10 @@ export function recordHookFailure(
  * file/stderr channels above — which are the ones that actually have to work.
  */
 function recordHookHealthRow(record: HookFailureRecord): void {
-  const { getMemoryDb } = require('../../memory-db.ts') as {
-    getMemoryDb: () => import('better-sqlite3').Database;
+  const { getMemoryDbToRecordFailure } = require('../../memory-db.ts') as {
+    getMemoryDbToRecordFailure: () => import('better-sqlite3').Database;
   };
-  const db = getMemoryDb();
+  const db = getMemoryDbToRecordFailure();
   try {
     db.prepare(
       `INSERT INTO hook_health (hook, error, context_json, occurred_at)

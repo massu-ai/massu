@@ -1437,20 +1437,35 @@ var init_timestamps = __esm({
 });
 
 // src/db-backup.ts
-import { existsSync as existsSync5, mkdirSync as mkdirSync5, readdirSync, statSync, unlinkSync, copyFileSync, rmSync as rmSync4 } from "fs";
-import { resolve as resolve3, join as join3, basename, dirname as dirname5 } from "path";
+import {
+  existsSync as existsSync5,
+  mkdirSync as mkdirSync5,
+  readdirSync,
+  statSync,
+  unlinkSync,
+  copyFileSync,
+  rmSync as rmSync4,
+  renameSync,
+  openSync as openSync2,
+  readSync,
+  closeSync as closeSync2
+} from "fs";
+import { resolve as resolve3, join as join3, basename, dirname as dirname5, isAbsolute } from "path";
 import { homedir as homedir3 } from "os";
-function dbBackupsRoot(home = homedir3()) {
-  return resolve3(home, ".massu", "db-backups");
+function dbBackupsRoot(home) {
+  const override = process.env.MASSU_DB_BACKUPS_DIR;
+  if (home === void 0 && override && isAbsolute(override)) return override;
+  const homeDir = home ?? homedir3();
+  return resolve3(homeDir, ".massu", "db-backups");
 }
-function projectBackupDir(projectRoot, home = homedir3()) {
+function projectBackupDir(projectRoot, home) {
   const slug = basename(projectRoot).replace(/[^A-Za-z0-9._-]/g, "_") || "project";
   return join3(dbBackupsRoot(home), slug);
 }
 function backupStamp(nowMs) {
   return new Date(nowMs).toISOString().replace(/[:.]/g, "-");
 }
-function listDbBackups(projectRoot, home = homedir3()) {
+function listDbBackups(projectRoot, home) {
   const dir = projectBackupDir(projectRoot, home);
   if (!existsSync5(dir)) return [];
   const out = [];
@@ -1463,7 +1478,7 @@ function listDbBackups(projectRoot, home = homedir3()) {
   }
   return out.sort((a, b) => b.mtimeMs - a.mtimeMs);
 }
-function hasFreshDbBackup(projectRoot, dbPath, nowMs = Date.now(), home = homedir3()) {
+function hasFreshDbBackup(projectRoot, dbPath, nowMs = Date.now(), home) {
   const name = basename(dbPath, ".db");
   const backups = listDbBackups(projectRoot, home).filter((b) => b.db === name);
   if (backups.length === 0) return false;
@@ -1487,19 +1502,85 @@ function integrityOk(dbPath) {
     }
   }
 }
-function backupDb(projectRoot, dbPath, nowMs = Date.now(), home = homedir3()) {
+function withDbBackupLock(projectRoot, dbPath, fn, home) {
+  const dir = projectBackupDir(projectRoot, home);
+  const lockPath = join3(dir, `.${basename(dbPath, ".db")}.lock`);
+  if (heldLocks.has(lockPath)) return fn();
+  mkdirSync5(dir, { recursive: true });
+  const lock = takeLock(lockPath, dbPath);
+  heldLocks.add(lockPath);
+  try {
+    return fn();
+  } finally {
+    heldLocks.delete(lockPath);
+    lock.close();
+  }
+}
+function takeLock(lockPath, dbPath) {
+  let lock = null;
+  try {
+    lock = openDatabase2(lockPath);
+    lock.pragma("busy_timeout = 0");
+    lock.exec("BEGIN IMMEDIATE");
+    return lock;
+  } catch (err) {
+    lock?.close();
+    const message = err instanceof Error ? err.message : String(err);
+    if (/locked|busy/i.test(message)) {
+      throw new DbBackupBusyError(`another process is already backing up or upgrading ${dbPath}`);
+    }
+    throw new DbBackupError(`cannot lock ${lockPath}: ${message}`);
+  }
+}
+function hasSqliteHeader(path) {
+  const fd = openSync2(path, "r");
+  try {
+    const head = Buffer.alloc(16);
+    readSync(fd, head, 0, 16, 0);
+    return head.toString("latin1") === "SQLite format 3\0";
+  } finally {
+    closeSync2(fd);
+  }
+}
+function sweepInterruptedBackups(projectRoot, dbName, nowMs = Date.now(), home) {
+  const dir = projectBackupDir(projectRoot, home);
+  if (!existsSync5(dir)) return 0;
+  const files = new Set(readdirSync(dir));
+  const stamped = /^(.+)-\d{4}-\d{2}-\d{2}T[\d-]+Z\.db(\.partial|\.partial-journal|-journal)?$/;
+  let removed = 0;
+  for (const f of files) {
+    const m = stamped.exec(f);
+    if (!m || m[1] !== dbName) continue;
+    const path = join3(dir, f);
+    try {
+      const old = nowMs - statSync(path).mtimeMs > FRESH_WINDOW_MS;
+      const dead = m[2]?.startsWith(".partial") || m[2] === "-journal" && old && !files.has(f.slice(0, -"-journal".length)) || m[2] === void 0 && old && !hasSqliteHeader(path);
+      if (!dead) continue;
+      unlinkSync(path);
+      if (m[2] === void 0) rmSync4(`${path}-journal`, { force: true });
+      removed++;
+    } catch {
+    }
+  }
+  return removed;
+}
+function backupDb(projectRoot, dbPath, nowMs = Date.now(), home) {
   if (!existsSync5(dbPath)) {
     throw new DbBackupError(`cannot back up a database that does not exist: ${dbPath}`);
   }
-  const dir = projectBackupDir(projectRoot, home);
-  mkdirSync5(dir, { recursive: true });
+  return withDbBackupLock(projectRoot, dbPath, () => writeBackup(projectRoot, dbPath, nowMs, home), home);
+}
+function writeBackup(projectRoot, dbPath, nowMs, home) {
   const name = basename(dbPath, ".db");
-  const dest = join3(dir, `${name}-${backupStamp(nowMs)}.db`);
+  const dest = join3(projectBackupDir(projectRoot, home), `${name}-${backupStamp(nowMs)}.db`);
+  const partial = `${dest}.partial`;
+  sweepInterruptedBackups(projectRoot, name, nowMs, home);
   let src = null;
   try {
     src = openDatabase2(dbPath, { readonly: true });
-    src.exec(`VACUUM INTO '${dest.replace(/'/g, "''")}'`);
+    src.exec(`VACUUM INTO '${partial.replace(/'/g, "''")}'`);
   } catch (err) {
+    discardPartial(partial);
     throw new DbBackupError(
       `VACUUM INTO failed for ${dbPath}: ${err instanceof Error ? err.message : String(err)}`
     );
@@ -1509,20 +1590,26 @@ function backupDb(projectRoot, dbPath, nowMs = Date.now(), home = homedir3()) {
     } catch {
     }
   }
-  if (!integrityOk(dest)) {
-    try {
-      unlinkSync(dest);
-    } catch {
-    }
+  if (!integrityOk(partial)) {
+    discardPartial(partial);
     throw new DbBackupError(
       `the backup of ${dbPath} FAILED its own integrity check and was deleted. A corrupt backup is worse than none \u2014 you only discover it when you need it.`
     );
   }
+  renameSync(partial, dest);
   pruneDbBackups(projectRoot, name, DEFAULT_RETENTION, home);
   const st = statSync(dest);
   return { db: name, path: dest, bytes: st.size, mtimeMs: st.mtimeMs };
 }
-function pruneDbBackups(projectRoot, dbName, keep = DEFAULT_RETENTION, home = homedir3()) {
+function discardPartial(partial) {
+  for (const path of [partial, `${partial}-journal`]) {
+    try {
+      rmSync4(path, { force: true });
+    } catch {
+    }
+  }
+}
+function pruneDbBackups(projectRoot, dbName, keep = DEFAULT_RETENTION, home) {
   const mine = listDbBackups(projectRoot, home).filter((b) => b.db === dbName);
   let removed = 0;
   for (const old of mine.slice(keep)) {
@@ -1534,7 +1621,7 @@ function pruneDbBackups(projectRoot, dbName, keep = DEFAULT_RETENTION, home = ho
   }
   return removed;
 }
-function backupBeforeSchemaChange(projectRoot, dbPath, onError, nowMs = Date.now(), home = homedir3()) {
+function backupBeforeSchemaChange(projectRoot, dbPath, onError, nowMs = Date.now(), home) {
   try {
     if (!existsSync5(dbPath)) return null;
     if (hasFreshDbBackup(projectRoot, dbPath, nowMs, home)) return null;
@@ -1544,7 +1631,7 @@ function backupBeforeSchemaChange(projectRoot, dbPath, onError, nowMs = Date.now
     return null;
   }
 }
-var DEFAULT_RETENTION, FRESH_WINDOW_MS, DbBackupError;
+var DEFAULT_RETENTION, FRESH_WINDOW_MS, DbBackupError, DbBackupBusyError, heldLocks;
 var init_db_backup = __esm({
   "src/db-backup.ts"() {
     "use strict";
@@ -1557,6 +1644,135 @@ var init_db_backup = __esm({
         this.name = "DbBackupError";
       }
     };
+    DbBackupBusyError = class extends DbBackupError {
+    };
+    heldLocks = /* @__PURE__ */ new Set();
+  }
+});
+
+// src/hooks/lib/hook-failure-signal.ts
+import { appendFileSync as appendFileSync2, mkdirSync as mkdirSync6, existsSync as existsSync6, renameSync as renameSync2, statSync as statSync2 } from "fs";
+import { join as join4, dirname as dirname6 } from "path";
+function resolveFailureLogPath() {
+  const explicit = process.env.MASSU_HOOK_FAILURE_LOG;
+  if (explicit) return explicit;
+  let dir = process.cwd();
+  for (let i = 0; i < 12; i++) {
+    if (existsSync6(join4(dir, ".massu")) || existsSync6(join4(dir, "massu.config.yaml"))) {
+      return join4(dir, ".massu", "hook-failures.jsonl");
+    }
+    const parent = dirname6(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return join4(process.cwd(), ".massu", "hook-failures.jsonl");
+}
+function moveFullLogAside(path) {
+  try {
+    if (statSync2(path).size >= MAX_FAILURE_LOG_BYTES) renameSync2(path, `${path}.1`);
+  } catch {
+  }
+}
+function recordHookFailure(hook, error, context) {
+  const record = {
+    hook,
+    error: error instanceof Error ? error.message : String(error),
+    stack: error instanceof Error ? error.stack?.split("\n").slice(0, 6).join("\n") : void 0,
+    context,
+    timestamp: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  let wroteSomething = false;
+  try {
+    const path = resolveFailureLogPath();
+    mkdirSync6(dirname6(path), { recursive: true });
+    moveFullLogAside(path);
+    appendFileSync2(path, JSON.stringify(record) + "\n", "utf-8");
+    wroteSomething = true;
+  } catch {
+  }
+  try {
+    process.stderr.write(
+      `[massu] HOOK FAILURE in ${hook}: ${record.error}
+[massu]   This is a bug in Massu, not in your code. See .massu/hook-failures.jsonl
+`
+    );
+    wroteSomething = true;
+  } catch {
+  }
+  try {
+    recordHookHealthRow(record);
+  } catch {
+  }
+  return wroteSomething;
+}
+function recordHookHealthRow(record) {
+  const { getMemoryDbToRecordFailure: getMemoryDbToRecordFailure2 } = (init_memory_db(), __toCommonJS(memory_db_exports));
+  const db = getMemoryDbToRecordFailure2();
+  try {
+    db.prepare(
+      `INSERT INTO hook_health (hook, error, context_json, occurred_at)
+       VALUES (?, ?, ?, ?)`
+    ).run(
+      record.hook,
+      record.error,
+      record.context ? JSON.stringify(record.context) : null,
+      record.timestamp
+    );
+  } finally {
+    db.close();
+  }
+}
+var MAX_FAILURE_LOG_BYTES;
+var init_hook_failure_signal = __esm({
+  "src/hooks/lib/hook-failure-signal.ts"() {
+    "use strict";
+    MAX_FAILURE_LOG_BYTES = 5 * 1024 * 1024;
+  }
+});
+
+// src/memory-upgrade.ts
+import { spawn } from "child_process";
+import { existsSync as existsSync7 } from "fs";
+import { dirname as dirname7, join as join5 } from "path";
+import { fileURLToPath } from "url";
+function mustNotUpgradeHere() {
+  return isServer || process.env.MASSU_HOOK_RUNTIME === "1";
+}
+function cliBundle(from) {
+  return [join5(from, "cli.js"), join5(from, "..", "cli.js")].find((p) => existsSync7(p));
+}
+function upgradeIsRunning(projectRoot, dbPath) {
+  try {
+    withDbBackupLock(projectRoot, dbPath, () => {
+    });
+    return false;
+  } catch (err) {
+    return err instanceof DbBackupBusyError;
+  }
+}
+function startMemoryUpgrade(projectRoot, dbPath, from = dirname7(fileURLToPath(import.meta.url))) {
+  if (started || upgradeIsRunning(projectRoot, dbPath)) return false;
+  try {
+    const cli = cliBundle(from);
+    if (!cli) throw new Error(`no cli.js beside or above ${from}`);
+    const env = { ...process.env };
+    delete env.MASSU_HOOK_RUNTIME;
+    spawn(process.execPath, [cli, "db", "migrate"], { cwd: projectRoot, env, detached: true, stdio: "ignore" }).on("error", (err) => recordHookFailure("memory-upgrade:spawn", err)).unref();
+    started = true;
+    return true;
+  } catch (err) {
+    recordHookFailure("memory-upgrade:spawn", err);
+    return false;
+  }
+}
+var isServer, started;
+var init_memory_upgrade = __esm({
+  "src/memory-upgrade.ts"() {
+    "use strict";
+    init_db_backup();
+    init_hook_failure_signal();
+    isServer = false;
+    started = false;
   }
 });
 
@@ -1807,77 +2023,6 @@ var init_rule_candidate_store = __esm({
   }
 });
 
-// src/hooks/lib/hook-failure-signal.ts
-import { appendFileSync as appendFileSync2, mkdirSync as mkdirSync6, existsSync as existsSync6 } from "fs";
-import { join as join4, dirname as dirname6 } from "path";
-function resolveFailureLogPath() {
-  const explicit = process.env.MASSU_HOOK_FAILURE_LOG;
-  if (explicit) return explicit;
-  let dir = process.cwd();
-  for (let i = 0; i < 12; i++) {
-    if (existsSync6(join4(dir, ".massu")) || existsSync6(join4(dir, "massu.config.yaml"))) {
-      return join4(dir, ".massu", "hook-failures.jsonl");
-    }
-    const parent = dirname6(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return join4(process.cwd(), ".massu", "hook-failures.jsonl");
-}
-function recordHookFailure(hook, error, context) {
-  const record = {
-    hook,
-    error: error instanceof Error ? error.message : String(error),
-    stack: error instanceof Error ? error.stack?.split("\n").slice(0, 6).join("\n") : void 0,
-    context,
-    timestamp: (/* @__PURE__ */ new Date()).toISOString()
-  };
-  let wroteSomething = false;
-  try {
-    const path = resolveFailureLogPath();
-    mkdirSync6(dirname6(path), { recursive: true });
-    appendFileSync2(path, JSON.stringify(record) + "\n", "utf-8");
-    wroteSomething = true;
-  } catch {
-  }
-  try {
-    process.stderr.write(
-      `[massu] HOOK FAILURE in ${hook}: ${record.error}
-[massu]   This is a bug in Massu, not in your code. See .massu/hook-failures.jsonl
-`
-    );
-    wroteSomething = true;
-  } catch {
-  }
-  try {
-    recordHookHealthRow(record);
-  } catch {
-  }
-  return wroteSomething;
-}
-function recordHookHealthRow(record) {
-  const { getMemoryDb: getMemoryDb2 } = (init_memory_db(), __toCommonJS(memory_db_exports));
-  const db = getMemoryDb2();
-  try {
-    db.prepare(
-      `INSERT INTO hook_health (hook, error, context_json, occurred_at)
-       VALUES (?, ?, ?, ?)`
-    ).run(
-      record.hook,
-      record.error,
-      record.context ? JSON.stringify(record.context) : null,
-      record.timestamp
-    );
-  } finally {
-    db.close();
-  }
-}
-var init_hook_failure_signal = __esm({
-  "src/hooks/lib/hook-failure-signal.ts"() {
-    "use strict";
-  }
-});
-
 // src/memory-embedder-tokenizer.ts
 import { readFileSync as readFileSync5 } from "fs";
 function loadVocab(vocabPath) {
@@ -2000,9 +2145,9 @@ var init_memory_embedder_tokenizer = __esm({
 });
 
 // src/memory-embedder.ts
-import { fileURLToPath } from "url";
-import { dirname as dirname7, join as join5 } from "path";
-import { existsSync as existsSync7 } from "fs";
+import { fileURLToPath as fileURLToPath2 } from "url";
+import { dirname as dirname8, join as join6 } from "path";
+import { existsSync as existsSync8 } from "fs";
 import { createRequire as createRequire3 } from "module";
 function getActiveEmbedModel() {
   return _activeModel;
@@ -2024,21 +2169,21 @@ function embeddingsDisabled() {
 }
 function resolveModelDir() {
   try {
-    let dir = dirname7(fileURLToPath(import.meta.url));
+    let dir = dirname8(fileURLToPath2(import.meta.url));
     let root = null;
     for (let i = 0; i < 8; i++) {
-      if (existsSync7(join5(dir, "package.json"))) {
+      if (existsSync8(join6(dir, "package.json"))) {
         root = dir;
         break;
       }
-      const parent = dirname7(dir);
+      const parent = dirname8(dir);
       if (parent === dir) break;
       dir = parent;
     }
     if (!root) return null;
     for (const rel of ["dist/embedder", "assets/embedder"]) {
-      const candidate = join5(root, rel);
-      if (existsSync7(join5(candidate, "model_quantized.onnx"))) return candidate;
+      const candidate = join6(root, rel);
+      if (existsSync8(join6(candidate, "model_quantized.onnx"))) return candidate;
     }
     return null;
   } catch {
@@ -2049,7 +2194,7 @@ function resolveWasmDir() {
   try {
     const req3 = createRequire3(import.meta.url);
     const main2 = req3.resolve(ORT_PKG);
-    return dirname7(main2);
+    return dirname8(main2);
   } catch {
     return null;
   }
@@ -2069,8 +2214,8 @@ async function getSession() {
       ort.env.wasm.proxy = false;
       ort.env.wasm.wasmPaths = wasmDir.endsWith("/") ? wasmDir : wasmDir + "/";
       _ortTensor = ort.Tensor;
-      const modelPath = join5(modelDir, "model_quantized.onnx");
-      const vocabPath = join5(modelDir, "vocab.txt");
+      const modelPath = join6(modelDir, "model_quantized.onnx");
+      const vocabPath = join6(modelDir, "vocab.txt");
       _vocab = loadVocab(vocabPath);
       const session = await ort.InferenceSession.create(modelPath, {
         executionProviders: ["wasm"],
@@ -2397,6 +2542,7 @@ __export(memory_db_exports, {
   getLastProcessedLine: () => getLastProcessedLine,
   getLatestSummaryRow: () => getLatestSummaryRow,
   getMemoryDb: () => getMemoryDb,
+  getMemoryDbToRecordFailure: () => getMemoryDbToRecordFailure,
   getMemoryMeta: () => getMemoryMeta,
   getObservabilityDbSize: () => getObservabilityDbSize,
   getRecentObservations: () => getRecentObservations,
@@ -2418,6 +2564,7 @@ __export(memory_db_exports, {
   migrateMemoryFilesFor4B: () => migrateMemoryFilesFor4B,
   migrateObservationEmbeddingChunks: () => migrateObservationEmbeddingChunks,
   migrateSharedMemoryFor5B: () => migrateSharedMemoryFor5B,
+  needsUpgrade: () => needsUpgrade,
   parsePlanProgress: () => parsePlanProgress,
   pruneOldConversationTurns: () => pruneOldConversationTurns,
   pruneOldObservations: () => pruneOldObservations,
@@ -2440,7 +2587,7 @@ __export(memory_db_exports, {
 });
 import { randomUUID as randomUUID2 } from "crypto";
 import { basename as basename2 } from "path";
-import { existsSync as existsSync8 } from "fs";
+import { existsSync as existsSync9 } from "fs";
 function sanitizeFts5Query(raw) {
   const trimmed = raw.trim();
   if (!trimmed) return '""';
@@ -2456,23 +2603,57 @@ function sanitizeFts5QueryOr(raw) {
 }
 function getMemoryDb() {
   const dbPath = getResolvedPaths().memoryDbPath;
-  const preExisting = existsSync8(dbPath);
+  const preExisting = existsSync9(dbPath);
+  const db = openMemoryFile(dbPath);
+  if (preExisting && needsUpgrade(db)) {
+    if (mustNotUpgradeHere()) startMemoryUpgrade(getProjectRoot(), dbPath);
+    else upgradeMemoryDb(db, dbPath);
+    return db;
+  }
+  initMemorySchema(db);
+  return db;
+}
+function getMemoryDbToRecordFailure() {
+  const db = openMemoryFile(getResolvedPaths().memoryDbPath);
+  if (!holdsMemory(db)) initMemorySchema(db);
+  return db;
+}
+function openMemoryFile(dbPath) {
   const db = openDatabase2(dbPath);
   db.pragma("journal_mode = WAL");
   db.pragma("foreign_keys = ON");
-  const onDisk = db.pragma("user_version", { simple: true });
-  if (preExisting && onDisk !== MEMORY_SCHEMA_VERSION) {
+  return db;
+}
+function holdsMemory(db) {
+  return db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sessions'").get() !== void 0;
+}
+function needsUpgrade(db) {
+  return memorySchemaVersionOf(db) < MEMORY_SCHEMA_VERSION && holdsMemory(db);
+}
+function memorySchemaVersionOf(db) {
+  return db.pragma("user_version", { simple: true });
+}
+function upgradeMemoryDb(db, dbPath) {
+  let entered = false;
+  const upgrade = () => {
+    entered = true;
+    if (!needsUpgrade(db)) return;
+    const onDisk = memorySchemaVersionOf(db);
     backupBeforeSchemaChange(
       getProjectRoot(),
       dbPath,
       (err) => recordHookFailure("memory-db:pre-ddl-backup", err, { dbPath, onDisk })
     );
+    initMemorySchema(db);
+  };
+  try {
+    withDbBackupLock(getProjectRoot(), dbPath, upgrade);
+  } catch (err) {
+    if (err instanceof DbBackupBusyError) return;
+    if (entered) throw err;
+    recordHookFailure("memory-db:upgrade-lock", err, { dbPath });
+    upgrade();
   }
-  initMemorySchema(db);
-  if (onDisk !== MEMORY_SCHEMA_VERSION) {
-    db.pragma(`user_version = ${MEMORY_SCHEMA_VERSION}`);
-  }
-  return db;
 }
 function pruneToolCostEvents(db) {
   const result = db.prepare(
@@ -2653,6 +2834,13 @@ function migrateAuditLogCheckExtension(db) {
   }
 }
 function initMemorySchema(db) {
+  if (memorySchemaVersionOf(db) > MEMORY_SCHEMA_VERSION) return;
+  createMemorySchema(db);
+  if (memorySchemaVersionOf(db) < MEMORY_SCHEMA_VERSION) {
+    db.pragma(`user_version = ${MEMORY_SCHEMA_VERSION}`);
+  }
+}
+function createMemorySchema(db) {
   db.exec(`
     -- Sessions table (linked to Claude Code session IDs)
     CREATE TABLE IF NOT EXISTS sessions (
@@ -4372,6 +4560,7 @@ var init_memory_db = __esm({
     init_memory_vector();
     init_timestamps();
     init_db_backup();
+    init_memory_upgrade();
     init_rule_delivery();
     init_rule_candidate_store();
     init_hook_failure_signal();
@@ -4850,8 +5039,8 @@ function buildCloudSession(db, sessionId) {
 
 // src/cost-reprice.ts
 init_config();
-import { existsSync as existsSync9 } from "fs";
-import { dirname as dirname8, join as join6 } from "path";
+import { existsSync as existsSync10 } from "fs";
+import { dirname as dirname9, join as join7 } from "path";
 
 // src/db.ts
 init_db_driver();
@@ -5126,7 +5315,7 @@ function initDataSchema(db) {
 }
 
 // src/feature-cost-attribution.ts
-import { isAbsolute, relative, resolve as resolve5 } from "path";
+import { isAbsolute as isAbsolute2, relative, resolve as resolve5 } from "path";
 
 // src/sentinel-db.ts
 init_config();
@@ -5185,9 +5374,9 @@ function sessionFileTouches(memDb, sessionId, projectRoot) {
   }
   const touches = /* @__PURE__ */ new Map();
   for (const { file, n } of rows) {
-    const abs = isAbsolute(file) ? file : resolve5(projectRoot, file);
+    const abs = isAbsolute2(file) ? file : resolve5(projectRoot, file);
     const rel = relative(projectRoot, abs);
-    const key = rel.startsWith("..") || isAbsolute(rel) ? abs : rel;
+    const key = rel.startsWith("..") || isAbsolute2(rel) ? abs : rel;
     touches.set(key, (touches.get(key) ?? 0) + Number(n));
   }
   return touches;
@@ -5230,7 +5419,7 @@ function attributeSessionCost(memDb, dataDb, sessionId, projectRoot) {
   const touches = sessionFileTouches(memDb, sessionId, projectRoot);
   const featuresOf = (file) => {
     const keys = getFeaturesByFile(dataDb, file).map((f) => f.feature_key);
-    if (!isAbsolute(file)) keys.push(...getFeaturesByFile(dataDb, resolve5(projectRoot, file)).map((f) => f.feature_key));
+    if (!isAbsolute2(file)) keys.push(...getFeaturesByFile(dataDb, resolve5(projectRoot, file)).map((f) => f.feature_key));
     return keys;
   };
   const rows = allocateSessionCost(touches, featuresOf, { tokens: cost.total_tokens, costUsd: cost.estimated_cost_usd });
@@ -5246,14 +5435,17 @@ init_memory_db();
 init_config();
 
 // src/model-pricing.ts
-var PRICING_VERSION = 1;
+var PRICING_VERSION = 2;
 var r = (input, cacheWrite5m, cacheWrite1h, cacheRead, output) => ({ input, cacheWrite5m, cacheWrite1h, cacheRead, output });
 var US = 1.1;
 var BUILT_IN_PRICES = {
+  "claude-fable-5-2": { ...r(8, 10, 16, 0.2, 40), fast: { input: 16, output: 80 }, usGeoMultiplier: US },
+  "claude-mythos-5-2": { ...r(8, 10, 16, 0.2, 40), fast: { input: 16, output: 80 }, usGeoMultiplier: US },
   "claude-fable-5-1": { ...r(10, 12.5, 20, 0.25, 50), usGeoMultiplier: US },
   "claude-mythos-5-1": { ...r(10, 12.5, 20, 0.25, 50), usGeoMultiplier: US },
   "claude-fable-5": { ...r(10, 12.5, 20, 1, 50), usGeoMultiplier: US },
   "claude-mythos-5": { ...r(10, 12.5, 20, 1, 50), usGeoMultiplier: US },
+  "claude-opus-5-6": { ...r(4, 5, 8, 0.2, 20), fast: { input: 8, output: 40 }, usGeoMultiplier: US },
   "claude-opus-5-5": { ...r(4, 5, 8, 0.2, 20), fast: { input: 8, output: 40 }, usGeoMultiplier: US },
   "claude-opus-5": { ...r(5, 6.25, 10, 0.5, 25), fast: { input: 10, output: 50 }, usGeoMultiplier: US },
   "claude-opus-4-8": { ...r(5, 6.25, 10, 0.5, 25), fast: { input: 10, output: 50 }, usGeoMultiplier: US },
@@ -5262,6 +5454,7 @@ var BUILT_IN_PRICES = {
   "claude-opus-4-5": r(5, 6.25, 10, 0.5, 25),
   "claude-opus-4-1": r(15, 18.75, 30, 1.5, 75),
   "claude-opus-4": r(15, 18.75, 30, 1.5, 75),
+  "claude-sonnet-5-6": { ...r(2, 2.5, 4, 0.1, 10), usGeoMultiplier: US },
   "claude-sonnet-5-5": { ...r(2, 2.5, 4, 0.1, 10), usGeoMultiplier: US },
   "claude-sonnet-5": { ...r(2, 2.5, 4, 0.2, 10), usGeoMultiplier: US },
   "claude-sonnet-4-6": { ...r(3, 3.75, 6, 0.3, 15), usGeoMultiplier: US },
@@ -5472,7 +5665,7 @@ var lastIdKey = (sid) => `cost_last_message:${sid}`;
 var sessionLeaseKey = (sid) => `session_end_lease:${sid}`;
 async function updateSessionCost(db, sessionId, transcriptPath, attribute = attributeFeatureCosts) {
   const row = db.prepare(`
-    SELECT pricing_version, total_tokens > 0 AND NOT EXISTS (
+    SELECT pricing_version, total_tokens, total_tokens > 0 AND NOT EXISTS (
       SELECT 1 FROM session_cost_days d WHERE d.session_id = c.session_id) AS undated
     FROM session_costs c WHERE session_id = ?`).get(sessionId);
   const cursor = Number(getMemoryMeta(db, cursorKey(sessionId)) ?? "0") || 0;
@@ -5482,6 +5675,11 @@ async function updateSessionCost(db, sessionId, transcriptPath, attribute = attr
   const slice = costTranscriptEntries(entries, {
     skipMessageId: incremental ? getMemoryMeta(db, lastIdKey(sessionId)) : null
   });
+  if (!incremental && row && row.total_tokens > 0) {
+    const counted = getMemoryMeta(db, lastIdKey(sessionId));
+    const complete = totalLines >= cursor && (!counted || entries.some((e) => e.message?.id === counted));
+    if (!complete) return;
+  }
   storeSessionCost(db, sessionId, slice, incremental ? "add" : "replace");
   setMemoryMeta(db, cursorKey(sessionId), String(totalLines));
   if (slice.lastMessageId) setMemoryMeta(db, lastIdKey(sessionId), slice.lastMessageId);
@@ -5500,33 +5698,38 @@ var attributeFeatureCosts = (db, sessionId) => {
 };
 function defaultTranscriptFor(sessionId) {
   if (!/^[A-Za-z0-9_-]+$/.test(sessionId)) return null;
-  const path = join6(dirname8(getResolvedPaths().memoryDir), `${sessionId}.jsonl`);
-  return existsSync9(path) ? path : null;
+  const path = join7(dirname9(getResolvedPaths().memoryDir), `${sessionId}.jsonl`);
+  return existsSync10(path) ? path : null;
 }
 async function repriceStoredSessions(db, opts = {}) {
   const deadlineAt = opts.deadlineAt ?? Infinity;
   const find = opts.findTranscript ?? defaultTranscriptFor;
-  const out = { repriced: 0, markedUnknown: 0, busy: 0, failed: 0, remaining: 0 };
+  const out = { repriced: 0, kept: 0, markedUnknown: 0, busy: 0, failed: 0, remaining: 0 };
   const stale = db.prepare(
-    `SELECT session_id FROM session_costs WHERE pricing_version < ? ORDER BY id LIMIT ?`
+    `SELECT id, session_id FROM session_costs WHERE pricing_version < ? AND id > ? ORDER BY id LIMIT ?`
   );
+  const current = db.prepare("SELECT pricing_version, total_tokens FROM session_costs WHERE session_id = ?");
   const ttlSec = 120;
-  const tried = /* @__PURE__ */ new Set();
+  let after = 0;
   outer: while (Date.now() < deadlineAt) {
-    const ids = stale.all(PRICING_VERSION, opts.batch ?? 50).map((r2) => r2.session_id).filter((sid) => !tried.has(sid));
-    if (ids.length === 0) break;
-    for (const sid of ids) {
+    const rows = stale.all(PRICING_VERSION, after, opts.batch ?? 50);
+    if (rows.length === 0) break;
+    for (const { id, session_id: sid } of rows) {
       if (Date.now() >= deadlineAt) break outer;
-      tried.add(sid);
+      after = id;
       if (!tryAcquireMetaLease(db, sessionLeaseKey(sid), ttlSec)) {
         out.busy++;
         continue;
       }
       try {
+        const row = current.get(sid);
+        if (row.pricing_version >= PRICING_VERSION) continue;
         const path = find(sid);
         if (path) {
           await updateSessionCost(db, sid, path, opts.attribute);
           out.repriced++;
+        } else if (row.total_tokens > 0) {
+          out.kept++;
         } else {
           markSessionCostUnknown(db, sid);
           (opts.attribute ?? attributeFeatureCosts)(db, sid);
@@ -5541,7 +5744,7 @@ async function repriceStoredSessions(db, opts = {}) {
       }
     }
   }
-  out.remaining = db.prepare("SELECT COUNT(*) n FROM session_costs WHERE pricing_version < ?").get(PRICING_VERSION).n;
+  out.remaining = db.prepare("SELECT COUNT(*) n FROM session_costs WHERE pricing_version < ?").get(PRICING_VERSION).n - out.kept;
   return out;
 }
 
@@ -5556,7 +5759,10 @@ var MIN_UPLOAD_MS = 3e3;
 var DATA_REFUSED = [400, 413, 422];
 var REFUSED_RETRY_MS = 24 * 60 * 60 * 1e3;
 async function priceFrom(db, sid, transcript) {
-  if (!tryAcquireMetaLease(db, sessionLeaseKey(sid), 120)) return;
+  if (!tryAcquireMetaLease(db, sessionLeaseKey(sid), 120)) {
+    markUnsent(db, sid);
+    return;
+  }
   try {
     await updateSessionCost(db, sid, transcript);
   } catch (err) {
@@ -5640,8 +5846,9 @@ async function uploadHistory(db, opts) {
       return out;
     }
     marks.set(sid, getMemoryMeta(db, UNSENT_PREFIX + sid));
-    const dated = db.prepare("SELECT 1 FROM session_cost_days WHERE session_id = ? LIMIT 1").get(sid);
-    const transcript = opts.which === "all" && !dated ? find(sid) : null;
+    const priced = db.prepare(`SELECT 1 FROM session_cost_days d JOIN session_costs c ON c.session_id = d.session_id
+      WHERE d.session_id = ? AND c.pricing_version = ? LIMIT 1`).get(sid, PRICING_VERSION);
+    const transcript = opts.which === "all" && !priced ? find(sid) : null;
     if (transcript && !opts.dryRun) await priceFrom(db, sid, transcript);
     const session = buildCloudSession(db, sid);
     const rows = buildCloudObservations(sid, db.prepare(
@@ -5682,8 +5889,8 @@ init_memory_db();
 init_rule_delivery();
 
 // src/session-archiver.ts
-import { existsSync as existsSync10, readFileSync as readFileSync6, writeFileSync as writeFileSync3, mkdirSync as mkdirSync7, renameSync } from "fs";
-import { resolve as resolve6, dirname as dirname9 } from "path";
+import { existsSync as existsSync11, readFileSync as readFileSync6, writeFileSync as writeFileSync3, mkdirSync as mkdirSync7, renameSync as renameSync3 } from "fs";
+import { resolve as resolve6, dirname as dirname10 } from "path";
 
 // src/session-state-generator.ts
 init_memory_db();
@@ -5834,16 +6041,16 @@ function archiveAndRegenerate(db, sessionId) {
   const archiveDir = resolved.sessionArchivePath;
   let archived = false;
   let archivePath;
-  if (existsSync10(currentMdPath)) {
+  if (existsSync11(currentMdPath)) {
     const existingContent = readFileSync6(currentMdPath, "utf-8");
     if (existingContent.trim().length > 10) {
       const { date, slug } = extractArchiveInfo(existingContent);
       archivePath = resolve6(archiveDir, `${date}-${slug}.md`);
-      if (!existsSync10(archiveDir)) {
+      if (!existsSync11(archiveDir)) {
         mkdirSync7(archiveDir, { recursive: true });
       }
       try {
-        renameSync(currentMdPath, archivePath);
+        renameSync3(currentMdPath, archivePath);
         archived = true;
       } catch (_e) {
         writeFileSync3(archivePath, existingContent);
@@ -5852,8 +6059,8 @@ function archiveAndRegenerate(db, sessionId) {
     }
   }
   const newContent = generateCurrentMd(db, sessionId);
-  const dir = dirname9(currentMdPath);
-  if (!existsSync10(dir)) {
+  const dir = dirname10(currentMdPath);
+  if (!existsSync11(dir)) {
     mkdirSync7(dir, { recursive: true });
   }
   writeFileSync3(currentMdPath, newContent, "utf-8");
@@ -5887,9 +6094,9 @@ function extractArchiveInfo(content) {
 }
 
 // src/team-rule-sync.ts
-import { existsSync as existsSync13, writeFileSync as writeFileSync6, unlinkSync as unlinkSync3, mkdirSync as mkdirSync9 } from "fs";
+import { existsSync as existsSync14, writeFileSync as writeFileSync6, unlinkSync as unlinkSync3, mkdirSync as mkdirSync9 } from "fs";
 import { homedir as homedir6 } from "os";
-import { join as join7, dirname as dirname11 } from "path";
+import { join as join8, dirname as dirname12 } from "path";
 
 // src/security/promotion-apply-mac.ts
 import { createHmac as createHmac2, timingSafeEqual as timingSafeEqual2 } from "crypto";
@@ -5897,7 +6104,7 @@ import { homedir as homedir5 } from "os";
 
 // src/memory-authorship.ts
 import { createHmac, randomBytes, timingSafeEqual } from "crypto";
-import { readFileSync as readFileSync7, writeFileSync as writeFileSync4, existsSync as existsSync11, mkdirSync as mkdirSync8, chmodSync as chmodSync3, statSync as statSync2 } from "fs";
+import { readFileSync as readFileSync7, writeFileSync as writeFileSync4, existsSync as existsSync12, mkdirSync as mkdirSync8, chmodSync as chmodSync3, statSync as statSync3 } from "fs";
 import { homedir as homedir4 } from "os";
 import { resolve as resolve7 } from "path";
 function renderKeyPath(home = homedir4()) {
@@ -5906,7 +6113,7 @@ function renderKeyPath(home = homedir4()) {
 function readRenderKey(home = homedir4()) {
   const p = renderKeyPath(home);
   try {
-    if (!existsSync11(p)) return void 0;
+    if (!existsSync12(p)) return void 0;
     const raw = readFileSync7(p);
     if (raw.length !== 32) return void 0;
     return raw;
@@ -6199,19 +6406,19 @@ function verifyPromotionEnvelope(payload) {
 // src/lib/safe-write.ts
 import {
   writeFileSync as writeFileSync5,
-  renameSync as renameSync2,
-  openSync as openSync2,
+  renameSync as renameSync4,
+  openSync as openSync3,
   fsyncSync as fsyncSync2,
-  closeSync as closeSync2,
-  existsSync as existsSync12,
+  closeSync as closeSync3,
+  existsSync as existsSync13,
   realpathSync,
   unlinkSync as unlinkSync2,
   accessSync as accessSync2,
-  statSync as statSync3,
+  statSync as statSync4,
   chmodSync as chmodSync4,
   constants
 } from "fs";
-import { dirname as dirname10, resolve as resolve8, relative as relative2, isAbsolute as isAbsolute2, basename as basename4, sep } from "path";
+import { dirname as dirname11, resolve as resolve8, relative as relative2, isAbsolute as isAbsolute3, basename as basename4, sep } from "path";
 var PathEscapeError = class extends Error {
   constructor(message) {
     super(message);
@@ -6277,10 +6484,10 @@ function isContainedIn(rootDir, candidate, opts = {}) {
   const abs = resolve8(root, candidate);
   const rel = relative2(root, abs);
   if (rel === "" && !opts.allowRoot) return false;
-  if (rel.startsWith("..") || isAbsolute2(rel)) return false;
+  if (rel.startsWith("..") || isAbsolute3(rel)) return false;
   let probe = abs;
-  while (!existsSync12(probe) && probe.length > 1) {
-    const parent = dirname10(probe);
+  while (!existsSync13(probe) && probe.length > 1) {
+    const parent = dirname11(probe);
     if (parent === probe) break;
     probe = parent;
   }
@@ -6294,34 +6501,34 @@ function isContainedIn(rootDir, candidate, opts = {}) {
   }
   const realRel = relative2(realRoot, realProbe);
   if (realRel === "") return true;
-  return !realRel.startsWith("..") && !isAbsolute2(realRel);
+  return !realRel.startsWith("..") && !isAbsolute3(realRel);
 }
 function atomicWriteFileSync(destPath, contents) {
-  const dir = dirname10(destPath);
+  const dir = dirname11(destPath);
   const tmp = resolve8(dir, `.${basename4(destPath)}.massu-tmp-${process.pid}`);
   let destMode;
-  if (existsSync12(destPath)) {
+  if (existsSync13(destPath)) {
     accessSync2(destPath, constants.W_OK);
-    destMode = statSync3(destPath).mode & 511;
+    destMode = statSync4(destPath).mode & 511;
   }
   let fd;
   try {
     writeFileSync5(tmp, contents, "utf-8");
     if (destMode !== void 0) chmodSync4(tmp, destMode);
-    fd = openSync2(tmp, "r+");
+    fd = openSync3(tmp, "r+");
     fsyncSync2(fd);
-    closeSync2(fd);
+    closeSync3(fd);
     fd = void 0;
-    renameSync2(tmp, destPath);
+    renameSync4(tmp, destPath);
   } catch (err) {
     if (fd !== void 0) {
       try {
-        closeSync2(fd);
+        closeSync3(fd);
       } catch {
       }
     }
     try {
-      if (existsSync12(tmp)) unlinkSync2(tmp);
+      if (existsSync13(tmp)) unlinkSync2(tmp);
     } catch {
     }
     throw err;
@@ -6480,7 +6687,7 @@ async function pullTeamPromotions(db, opts = {}) {
       result.revoked_handled += 1;
       continue;
     }
-    if (existsSync13(candidatePath) || alreadyApplied(db, p.prompt_hash)) {
+    if (existsSync14(candidatePath) || alreadyApplied(db, p.prompt_hash)) {
       result.skipped += 1;
       continue;
     }
@@ -6516,7 +6723,7 @@ function isValidWirePromotion(p) {
   return typeof r2.prompt_hash === "string" && PROMPT_HASH_RE.test(r2.prompt_hash) && typeof r2.destination === "string" && typeof r2.draft_text === "string" && typeof r2.promoted_by === "string" && typeof r2.promoted_at === "string";
 }
 function sidecarPath(projectRoot, promptHash) {
-  return join7(projectRoot, ".massu", "rule-candidates", `${promptHash}.json`);
+  return join8(projectRoot, ".massu", "rule-candidates", `${promptHash}.json`);
 }
 function alreadyApplied(db, promptHash) {
   try {
@@ -6530,7 +6737,7 @@ function alreadyApplied(db, promptHash) {
   }
 }
 function handleRevocation(db, projectRoot, candidatePath, promptHash) {
-  if (existsSync13(candidatePath)) {
+  if (existsSync14(candidatePath)) {
     try {
       unlinkSync3(candidatePath);
     } catch {
@@ -6583,8 +6790,8 @@ function materializeCandidate(db, projectRoot, candidatePath, p, orgId, home) {
     draft_text: p.draft_text,
     ...p.review_attestation !== void 0 ? { publisher_review_attestation: p.review_attestation } : {}
   };
-  const dir = dirname11(candidatePath);
-  if (!existsSync13(dir)) mkdirSync9(dir, { recursive: true });
+  const dir = dirname12(candidatePath);
+  if (!existsSync14(dir)) mkdirSync9(dir, { recursive: true });
   writeFileSync6(candidatePath, JSON.stringify(sidecar, null, 2), "utf-8");
   try {
     shareObservation(db, p.promoted_by, getProjectName(), "rule_promotion", promptText, {
@@ -6679,23 +6886,23 @@ function tofuPinSharedFingerprint(db, originRepoId, fingerprint) {
 // src/memory-repos-registry.ts
 import {
   chmodSync as chmodSync5,
-  existsSync as existsSync14,
+  existsSync as existsSync15,
   mkdirSync as mkdirSync10,
   readFileSync as readFileSync9,
   writeFileSync as writeFileSync7
 } from "fs";
 import { homedir as homedir7 } from "os";
-import { dirname as dirname12, join as join8 } from "path";
+import { dirname as dirname13, join as join9 } from "path";
 var REPOS_REGISTRY_VERSION = 1;
 function reposRegistryPath(home = homedir7()) {
-  return join8(home, ".massu", "repos.json");
+  return join9(home, ".massu", "repos.json");
 }
 function emptyRegistry() {
   return { version: REPOS_REGISTRY_VERSION, repos: [] };
 }
 function readReposRegistry(home = homedir7()) {
   const p = reposRegistryPath(home);
-  if (!existsSync14(p)) return emptyRegistry();
+  if (!existsSync15(p)) return emptyRegistry();
   try {
     const parsed = JSON.parse(readFileSync9(p, "utf-8"));
     if (!parsed || typeof parsed !== "object") return emptyRegistry();
@@ -6718,7 +6925,7 @@ function upsertRepoRegistration(entry, home = homedir7()) {
   next.push(entry);
   const out = { version: REPOS_REGISTRY_VERSION, repos: next };
   const p = reposRegistryPath(home);
-  mkdirSync10(dirname12(p), { recursive: true, mode: 448 });
+  mkdirSync10(dirname13(p), { recursive: true, mode: 448 });
   writeFileSync7(p, JSON.stringify(out, null, 2), { mode: 384 });
   chmodSync5(p, 384);
 }
@@ -6729,13 +6936,13 @@ import { homedir as homedir9 } from "os";
 // src/security/local-share-signer.ts
 import {
   chmodSync as chmodSync6,
-  existsSync as existsSync15,
+  existsSync as existsSync16,
   mkdirSync as mkdirSync11,
   readFileSync as readFileSync10,
   writeFileSync as writeFileSync8
 } from "fs";
 import { homedir as homedir8 } from "os";
-import { join as join9 } from "path";
+import { join as join10 } from "path";
 import {
   createHash as createHash4,
   createPrivateKey,
@@ -6778,18 +6985,18 @@ function hashSharedMemoryRecord(record) {
 
 // src/security/local-share-signer.ts
 function localShareKeyDir(home = homedir8()) {
-  return join9(home, ".massu", "keys");
+  return join10(home, ".massu", "keys");
 }
 function localSharePrivKeyPath(home = homedir8()) {
-  return join9(localShareKeyDir(home), "local-share.key");
+  return join10(localShareKeyDir(home), "local-share.key");
 }
 function localSharePubKeyPath(home = homedir8()) {
-  return join9(localShareKeyDir(home), "local-share.pub");
+  return join10(localShareKeyDir(home), "local-share.pub");
 }
 var SPKI_ED25519_PREFIX_LEN = 12;
 function ensureLocalShareKeypair(home = homedir8()) {
   const privPath = localSharePrivKeyPath(home);
-  if (existsSync15(privPath)) return;
+  if (existsSync16(privPath)) return;
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const privPem = privateKey.export({ format: "pem", type: "pkcs8" });
   const pubPem = publicKey.export({ format: "pem", type: "spki" });
@@ -7046,8 +7253,8 @@ function drop(db, reason, meta) {
 // src/shared-memory-export.ts
 init_config();
 import { homedir as homedir11 } from "os";
-import { join as join10, dirname as dirname13 } from "path";
-import { mkdirSync as mkdirSync12, chmodSync as chmodSync7, writeFileSync as writeFileSync9, renameSync as renameSync3, openSync as openSync3, fsyncSync as fsyncSync3, closeSync as closeSync3 } from "fs";
+import { join as join11, dirname as dirname14 } from "path";
+import { mkdirSync as mkdirSync12, chmodSync as chmodSync7, writeFileSync as writeFileSync9, renameSync as renameSync5, openSync as openSync4, fsyncSync as fsyncSync3, closeSync as closeSync4 } from "fs";
 
 // src/consolidation-config.ts
 init_config();
@@ -7221,16 +7428,16 @@ function zero(enabled) {
 }
 function ensureSharingBackup(db, repoId, home, nowEpoch, backupDirOverride) {
   if (getMemoryMeta(db, BACKUP_DONE_KEY)) return;
-  const backupDir = backupDirOverride ?? join10(home, ".massu", "shared", "backups", repoId);
-  const dest = join10(backupDir, `memory-${nowEpoch}.db`);
+  const backupDir = backupDirOverride ?? join11(home, ".massu", "shared", "backups", repoId);
+  const dest = join11(backupDir, `memory-${nowEpoch}.db`);
   const snapshot = db.serialize();
-  mkdirSync12(dirname13(dest), { recursive: true, mode: 448 });
+  mkdirSync12(dirname14(dest), { recursive: true, mode: 448 });
   const tmp = `${dest}.tmp-${process.pid}`;
   writeFileSync9(tmp, snapshot, { mode: 384 });
-  const fd = openSync3(tmp, "r+");
+  const fd = openSync4(tmp, "r+");
   fsyncSync3(fd);
-  closeSync3(fd);
-  renameSync3(tmp, dest);
+  closeSync4(fd);
+  renameSync5(tmp, dest);
   chmodSync7(dest, 384);
   setMemoryMeta(db, BACKUP_DONE_KEY, String(nowEpoch));
 }
@@ -7385,24 +7592,24 @@ function auditExportRefused(db, obsId, reason) {
 // src/shared-memory-transport.ts
 import {
   chmodSync as chmodSync8,
-  existsSync as existsSync16,
+  existsSync as existsSync17,
   mkdirSync as mkdirSync13,
   readdirSync as readdirSync2,
   readFileSync as readFileSync11
 } from "fs";
 import { homedir as homedir12 } from "os";
-import { join as join11 } from "path";
+import { join as join12 } from "path";
 import { createHash as createHash5 } from "crypto";
 var REPO_ID_PATH_RE = /^[0-9a-f-]{36}$/;
 var CONTENT_HASH_RE = /^[0-9a-f]{64}$/;
 function sharedRootDir(home = homedir12()) {
-  return join11(home, ".massu", "shared");
+  return join12(home, ".massu", "shared");
 }
 function outboxDirFor(originRepoId, home = homedir12()) {
   if (!REPO_ID_PATH_RE.test(originRepoId)) {
     throw new Error(`refusing to use an unvalidated repo_id as a path component: ${originRepoId}`);
   }
-  const rel = join11("outbox", originRepoId);
+  const rel = join12("outbox", originRepoId);
   return assertContainedIn(sharedRootDir(home), rel, { allowNested: true });
 }
 function envelopeContentHash(env) {
@@ -7432,7 +7639,7 @@ var LocalFsTransport = class {
     } catch {
       return [];
     }
-    if (!existsSync16(dir)) return [];
+    if (!existsSync17(dir)) return [];
     const out = [];
     for (const name of readdirSync2(dir)) {
       if (!name.endsWith(".json")) continue;
@@ -8178,8 +8385,8 @@ ${d.decision}`.trim(),
 // src/memory-consolidate.ts
 init_memory_db();
 import { createHash as createHash7 } from "crypto";
-import { existsSync as existsSync17, mkdirSync as mkdirSync14, writeFileSync as writeFileSync10 } from "fs";
-import { join as join12 } from "path";
+import { existsSync as existsSync18, mkdirSync as mkdirSync14, writeFileSync as writeFileSync10 } from "fs";
+import { join as join13 } from "path";
 init_memory_embedder();
 init_memory_vector();
 var LEASE_KEY = "consolidate_lease";
@@ -8340,7 +8547,7 @@ ${r2.detail ?? ""}`.trim());
     }
     clusters.push(cluster);
   }
-  const candidateDir = join12(projectRoot, ".massu", "rule-candidates");
+  const candidateDir = join13(projectRoot, ".massu", "rule-candidates");
   let promoted = 0;
   for (const cluster of clusters) {
     const occurrences = cluster.reduce((n, c) => n + (c.recurrence_count || 1), 0);
@@ -8353,8 +8560,8 @@ ${r2.detail ?? ""}`.trim());
 ${representative.detail}` : ""}`;
     const clusterKey = cluster.map((c) => c.title.toLowerCase().replace(/\s+/g, " ").trim()).sort().join("|");
     const promptHash = createHash7("sha256").update(clusterKey).digest("hex").slice(0, 16);
-    const candidatePath = join12(candidateDir, `${promptHash}.json`);
-    if (existsSync17(candidatePath)) continue;
+    const candidatePath = join13(candidateDir, `${promptHash}.json`);
+    if (existsSync18(candidatePath)) continue;
     if (dryRun) {
       promoted++;
       continue;
@@ -8590,7 +8797,7 @@ function describeFreePages(r2) {
 }
 
 // src/hooks/lib/is-direct-invocation.ts
-import { fileURLToPath as fileURLToPath2, pathToFileURL } from "url";
+import { fileURLToPath as fileURLToPath3, pathToFileURL } from "url";
 function isDirectInvocation(moduleUrl) {
   const entry = process.argv[1];
   if (!entry) return false;
@@ -8600,7 +8807,7 @@ function isDirectInvocation(moduleUrl) {
     return false;
   }
   try {
-    return isSameRealPath(fileURLToPath2(moduleUrl), entry);
+    return isSameRealPath(fileURLToPath3(moduleUrl), entry);
   } catch {
     return false;
   }

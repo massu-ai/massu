@@ -8,8 +8,10 @@
  *
  * A row priced under an older PRICING_VERSION — including every row written before
  * per-response pricing existed, all of which held 0 tokens — is recomputed from its
- * transcript when the transcript still exists, and marked 'unknown' when it does not
- * (operator decision 2026-11-09). Never $0 for a cost nobody measured.
+ * transcript when the transcript still exists. When it does not, a row that was measured keeps
+ * its numbers (Claude Code deletes old transcripts, so a new price list must not erase them),
+ * and a row that never was is marked 'unknown' (operator decision 2026-11-09). Never $0 for a
+ * cost nobody measured.
  */
 import { existsSync } from 'fs';
 import { dirname, join } from 'path';
@@ -34,7 +36,8 @@ export const sessionLeaseKey = (sid: string) => `session_end_lease:${sid}`;
  * Incremental when the row is already priced under the current PRICING_VERSION: parse only
  * the lines after the cost cursor, skip lines of the last response already counted (one
  * response spans several lines, and a run can end between them), and add. Otherwise —
- * no row, an older pricing version, or no cursor — parse from line 0 and REPLACE.
+ * no row, an older pricing version, or no cursor — parse from line 0 and REPLACE, unless the
+ * transcript no longer holds what was measured from it: then the measured row stands.
  */
 export async function updateSessionCost(
   db: Database.Database,
@@ -44,10 +47,10 @@ export async function updateSessionCost(
 ): Promise<void> {
   // A total with tokens but no day rows predates the per-day split: read the transcript again.
   const row = db.prepare(`
-    SELECT pricing_version, total_tokens > 0 AND NOT EXISTS (
+    SELECT pricing_version, total_tokens, total_tokens > 0 AND NOT EXISTS (
       SELECT 1 FROM session_cost_days d WHERE d.session_id = c.session_id) AS undated
     FROM session_costs c WHERE session_id = ?`)
-    .get(sessionId) as { pricing_version: number; undated: number } | undefined;
+    .get(sessionId) as { pricing_version: number; total_tokens: number; undated: number } | undefined;
   const cursor = Number(getMemoryMeta(db, cursorKey(sessionId)) ?? '0') || 0;
   const incremental = row?.pricing_version === PRICING_VERSION && !row.undated && cursor > 0;
   const from = incremental ? cursor : 0;
@@ -55,6 +58,11 @@ export async function updateSessionCost(
   const slice = costTranscriptEntries(entries, {
     skipMessageId: incremental ? getMemoryMeta(db, lastIdKey(sessionId)) : null,
   });
+  if (!incremental && row && row.total_tokens > 0) {
+    const counted = getMemoryMeta(db, lastIdKey(sessionId));
+    const complete = totalLines >= cursor && (!counted || entries.some((e) => e.message?.id === counted));
+    if (!complete) return;
+  }
   storeSessionCost(db, sessionId, slice, incremental ? 'add' : 'replace');
   setMemoryMeta(db, cursorKey(sessionId), String(totalLines));
   if (slice.lastMessageId) setMemoryMeta(db, lastIdKey(sessionId), slice.lastMessageId);
@@ -90,19 +98,22 @@ export function defaultTranscriptFor(sessionId: string): string | null {
 
 export interface RepriceResult {
   repriced: number;
+  /** Measured rows whose transcript is gone: they stand, still marked with the price list they are from. */
+  kept: number;
   markedUnknown: number;
   /** Sessions skipped because a session-end run held them; they are retried next time. */
   busy: number;
   /** Sessions whose repricing threw; counted, reported, retried next run (never aborts the batch). */
   failed: number;
-  /** Rows still on an older pricing version when the run stopped. */
+  /** Rows still to do when the run stopped. */
   remaining: number;
 }
 
 /**
  * Reprice stored rows that predate the current price list, oldest first, until
- * `deadlineAt`. Resumable: each finished row carries PRICING_VERSION and drops out of the
- * candidate set, so slices across many runs converge to one full pass.
+ * `deadlineAt`. Resumable: each repriced row carries PRICING_VERSION and drops out of the
+ * candidate set, so slices across many runs converge to one full pass. A kept row costs one
+ * file lookup per run.
  */
 export async function repriceStoredSessions(
   db: Database.Database,
@@ -110,29 +121,33 @@ export async function repriceStoredSessions(
 ): Promise<RepriceResult> {
   const deadlineAt = opts.deadlineAt ?? Infinity;
   const find = opts.findTranscript ?? defaultTranscriptFor;
-  const out: RepriceResult = { repriced: 0, markedUnknown: 0, busy: 0, failed: 0, remaining: 0 };
+  const out: RepriceResult = { repriced: 0, kept: 0, markedUnknown: 0, busy: 0, failed: 0, remaining: 0 };
   const stale = db.prepare(
-    `SELECT session_id FROM session_costs WHERE pricing_version < ? ORDER BY id LIMIT ?`,
+    `SELECT id, session_id FROM session_costs WHERE pricing_version < ? AND id > ? ORDER BY id LIMIT ?`,
   );
+  const current = db.prepare('SELECT pricing_version, total_tokens FROM session_costs WHERE session_id = ?');
   const ttlSec = 120;
-  const tried = new Set<string>();
+  let after = 0;
   outer: while (Date.now() < deadlineAt) {
-    const ids = (stale.all(PRICING_VERSION, opts.batch ?? 50) as Array<{ session_id: string }>)
-      .map((r) => r.session_id)
-      .filter((sid) => !tried.has(sid));
-    if (ids.length === 0) break;
-    for (const sid of ids) {
+    const rows = stale.all(PRICING_VERSION, after, opts.batch ?? 50) as Array<{ id: number; session_id: string }>;
+    if (rows.length === 0) break;
+    for (const { id, session_id: sid } of rows) {
       if (Date.now() >= deadlineAt) break outer;
-      tried.add(sid);
+      after = id;
       if (!tryAcquireMetaLease(db, sessionLeaseKey(sid), ttlSec)) {
         out.busy++;
         continue;
       }
       try {
+        // The session's own run may have stored its cost since this page was read.
+        const row = current.get(sid) as { pricing_version: number; total_tokens: number };
+        if (row.pricing_version >= PRICING_VERSION) continue;
         const path = find(sid);
         if (path) {
           await updateSessionCost(db, sid, path, opts.attribute);
           out.repriced++;
+        } else if (row.total_tokens > 0) {
+          out.kept++;
         } else {
           markSessionCostUnknown(db, sid);
           (opts.attribute ?? attributeFeatureCosts)(db, sid); // unknown cost -> no feature rows
@@ -149,6 +164,6 @@ export async function repriceStoredSessions(
     }
   }
   out.remaining = (db.prepare('SELECT COUNT(*) n FROM session_costs WHERE pricing_version < ?')
-    .get(PRICING_VERSION) as { n: number }).n;
+    .get(PRICING_VERSION) as { n: number }).n - out.kept;
   return out;
 }

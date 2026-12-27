@@ -16,12 +16,13 @@
  *
  * PRICES: copied from the official page below on PRICE_TABLE_AS_OF. When prices change,
  * update the table AND bump PRICING_VERSION; stored session rows priced under an older
- * version are then repriced from their transcripts (cost-reprice.ts).
+ * version are then repriced from their transcripts (cost-reprice.ts). A row whose transcript
+ * is gone keeps the cost it was measured at.
  */
 
 export const PRICE_TABLE_SOURCE = 'https://platform.claude.com/docs/en/about-claude/pricing';
-export const PRICE_TABLE_AS_OF = '2026-11-09';
-export const PRICING_VERSION = 1;
+export const PRICE_TABLE_AS_OF = '2026-12-26';
+export const PRICING_VERSION = 2;
 
 /** Dollars per million tokens. */
 export interface Rates {
@@ -47,10 +48,13 @@ const US = 1.1;
 
 /** Keys are model ids with any `-YYYYMMDD` snapshot suffix removed (see normalizeModelId). */
 export const BUILT_IN_PRICES: Readonly<Record<string, ModelPrice>> = {
+  'claude-fable-5-2': { ...r(8, 10, 16, 0.2, 40), fast: { input: 16, output: 80 }, usGeoMultiplier: US },
+  'claude-mythos-5-2': { ...r(8, 10, 16, 0.2, 40), fast: { input: 16, output: 80 }, usGeoMultiplier: US },
   'claude-fable-5-1': { ...r(10, 12.5, 20, 0.25, 50), usGeoMultiplier: US },
   'claude-mythos-5-1': { ...r(10, 12.5, 20, 0.25, 50), usGeoMultiplier: US },
   'claude-fable-5': { ...r(10, 12.5, 20, 1, 50), usGeoMultiplier: US },
   'claude-mythos-5': { ...r(10, 12.5, 20, 1, 50), usGeoMultiplier: US },
+  'claude-opus-5-6': { ...r(4, 5, 8, 0.2, 20), fast: { input: 8, output: 40 }, usGeoMultiplier: US },
   'claude-opus-5-5': { ...r(4, 5, 8, 0.2, 20), fast: { input: 8, output: 40 }, usGeoMultiplier: US },
   'claude-opus-5': { ...r(5, 6.25, 10, 0.5, 25), fast: { input: 10, output: 50 }, usGeoMultiplier: US },
   'claude-opus-4-8': { ...r(5, 6.25, 10, 0.5, 25), fast: { input: 10, output: 50 }, usGeoMultiplier: US },
@@ -59,6 +63,7 @@ export const BUILT_IN_PRICES: Readonly<Record<string, ModelPrice>> = {
   'claude-opus-4-5': r(5, 6.25, 10, 0.5, 25),
   'claude-opus-4-1': r(15, 18.75, 30, 1.5, 75),
   'claude-opus-4': r(15, 18.75, 30, 1.5, 75),
+  'claude-sonnet-5-6': { ...r(2, 2.5, 4, 0.1, 10), usGeoMultiplier: US },
   'claude-sonnet-5-5': { ...r(2, 2.5, 4, 0.1, 10), usGeoMultiplier: US },
   'claude-sonnet-5': { ...r(2, 2.5, 4, 0.2, 10), usGeoMultiplier: US },
   'claude-sonnet-4-6': { ...r(3, 3.75, 6, 0.3, 15), usGeoMultiplier: US },

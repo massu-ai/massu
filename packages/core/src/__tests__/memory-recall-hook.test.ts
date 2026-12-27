@@ -44,6 +44,7 @@ function makeProject(seed?: (db: Database.Database) => void): string {
   created.push(dir);
   writeFileSync(resolve(dir, 'massu.config.yaml'), MINIMAL_CONFIG);
   mkdirSync(resolve(dir, '.massu'), { recursive: true });
+  mkdirSync(resolve(dir, 'home'));
   const db = new Database(resolve(dir, '.massu', 'memory.db'));
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
@@ -66,7 +67,8 @@ function runHook(cwd: string, prompt: string): { stdout: string; code: number | 
     encoding: 'utf-8',
     cwd,
     input,
-    env: { ...process.env, MASSU_DISABLE_EMBEDDINGS: '1' },
+    // Its own home, in the project folder this file removes: the hook must not reach ~/.massu.
+    env: { ...process.env, HOME: resolve(cwd, 'home'), MASSU_DISABLE_EMBEDDINGS: '1' },
     timeout: 20000,
   });
   return { stdout: r.stdout ?? '', code: r.status };
@@ -126,7 +128,7 @@ describe.skipIf(!existsSync(HOOK))('P3-001: memory-recall hook (end-to-end)', ()
       encoding: 'utf-8',
       cwd: dir,
       input: 'not json at all {{{',
-      env: { ...process.env, MASSU_DISABLE_EMBEDDINGS: '1' },
+      env: { ...process.env, HOME: resolve(dir, 'home'), MASSU_DISABLE_EMBEDDINGS: '1' },
       timeout: 20000,
     });
     expect(r.status).toBe(0);

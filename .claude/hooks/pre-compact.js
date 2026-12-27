@@ -1416,20 +1416,35 @@ var init_timestamps = __esm({
 });
 
 // src/db-backup.ts
-import { existsSync as existsSync5, mkdirSync as mkdirSync5, readdirSync, statSync, unlinkSync, copyFileSync, rmSync as rmSync4 } from "fs";
-import { resolve as resolve3, join as join3, basename, dirname as dirname5 } from "path";
+import {
+  existsSync as existsSync5,
+  mkdirSync as mkdirSync5,
+  readdirSync,
+  statSync,
+  unlinkSync,
+  copyFileSync,
+  rmSync as rmSync4,
+  renameSync,
+  openSync as openSync2,
+  readSync,
+  closeSync as closeSync2
+} from "fs";
+import { resolve as resolve3, join as join3, basename, dirname as dirname5, isAbsolute } from "path";
 import { homedir as homedir3 } from "os";
-function dbBackupsRoot(home = homedir3()) {
-  return resolve3(home, ".massu", "db-backups");
+function dbBackupsRoot(home) {
+  const override = process.env.MASSU_DB_BACKUPS_DIR;
+  if (home === void 0 && override && isAbsolute(override)) return override;
+  const homeDir = home ?? homedir3();
+  return resolve3(homeDir, ".massu", "db-backups");
 }
-function projectBackupDir(projectRoot, home = homedir3()) {
+function projectBackupDir(projectRoot, home) {
   const slug = basename(projectRoot).replace(/[^A-Za-z0-9._-]/g, "_") || "project";
   return join3(dbBackupsRoot(home), slug);
 }
 function backupStamp(nowMs) {
   return new Date(nowMs).toISOString().replace(/[:.]/g, "-");
 }
-function listDbBackups(projectRoot, home = homedir3()) {
+function listDbBackups(projectRoot, home) {
   const dir = projectBackupDir(projectRoot, home);
   if (!existsSync5(dir)) return [];
   const out = [];
@@ -1442,7 +1457,7 @@ function listDbBackups(projectRoot, home = homedir3()) {
   }
   return out.sort((a, b) => b.mtimeMs - a.mtimeMs);
 }
-function hasFreshDbBackup(projectRoot, dbPath, nowMs = Date.now(), home = homedir3()) {
+function hasFreshDbBackup(projectRoot, dbPath, nowMs = Date.now(), home) {
   const name = basename(dbPath, ".db");
   const backups = listDbBackups(projectRoot, home).filter((b) => b.db === name);
   if (backups.length === 0) return false;
@@ -1466,19 +1481,85 @@ function integrityOk(dbPath) {
     }
   }
 }
-function backupDb(projectRoot, dbPath, nowMs = Date.now(), home = homedir3()) {
+function withDbBackupLock(projectRoot, dbPath, fn, home) {
+  const dir = projectBackupDir(projectRoot, home);
+  const lockPath = join3(dir, `.${basename(dbPath, ".db")}.lock`);
+  if (heldLocks.has(lockPath)) return fn();
+  mkdirSync5(dir, { recursive: true });
+  const lock = takeLock(lockPath, dbPath);
+  heldLocks.add(lockPath);
+  try {
+    return fn();
+  } finally {
+    heldLocks.delete(lockPath);
+    lock.close();
+  }
+}
+function takeLock(lockPath, dbPath) {
+  let lock = null;
+  try {
+    lock = openDatabase2(lockPath);
+    lock.pragma("busy_timeout = 0");
+    lock.exec("BEGIN IMMEDIATE");
+    return lock;
+  } catch (err) {
+    lock?.close();
+    const message = err instanceof Error ? err.message : String(err);
+    if (/locked|busy/i.test(message)) {
+      throw new DbBackupBusyError(`another process is already backing up or upgrading ${dbPath}`);
+    }
+    throw new DbBackupError(`cannot lock ${lockPath}: ${message}`);
+  }
+}
+function hasSqliteHeader(path) {
+  const fd = openSync2(path, "r");
+  try {
+    const head = Buffer.alloc(16);
+    readSync(fd, head, 0, 16, 0);
+    return head.toString("latin1") === "SQLite format 3\0";
+  } finally {
+    closeSync2(fd);
+  }
+}
+function sweepInterruptedBackups(projectRoot, dbName, nowMs = Date.now(), home) {
+  const dir = projectBackupDir(projectRoot, home);
+  if (!existsSync5(dir)) return 0;
+  const files = new Set(readdirSync(dir));
+  const stamped = /^(.+)-\d{4}-\d{2}-\d{2}T[\d-]+Z\.db(\.partial|\.partial-journal|-journal)?$/;
+  let removed = 0;
+  for (const f of files) {
+    const m = stamped.exec(f);
+    if (!m || m[1] !== dbName) continue;
+    const path = join3(dir, f);
+    try {
+      const old = nowMs - statSync(path).mtimeMs > FRESH_WINDOW_MS;
+      const dead = m[2]?.startsWith(".partial") || m[2] === "-journal" && old && !files.has(f.slice(0, -"-journal".length)) || m[2] === void 0 && old && !hasSqliteHeader(path);
+      if (!dead) continue;
+      unlinkSync(path);
+      if (m[2] === void 0) rmSync4(`${path}-journal`, { force: true });
+      removed++;
+    } catch {
+    }
+  }
+  return removed;
+}
+function backupDb(projectRoot, dbPath, nowMs = Date.now(), home) {
   if (!existsSync5(dbPath)) {
     throw new DbBackupError(`cannot back up a database that does not exist: ${dbPath}`);
   }
-  const dir = projectBackupDir(projectRoot, home);
-  mkdirSync5(dir, { recursive: true });
+  return withDbBackupLock(projectRoot, dbPath, () => writeBackup(projectRoot, dbPath, nowMs, home), home);
+}
+function writeBackup(projectRoot, dbPath, nowMs, home) {
   const name = basename(dbPath, ".db");
-  const dest = join3(dir, `${name}-${backupStamp(nowMs)}.db`);
+  const dest = join3(projectBackupDir(projectRoot, home), `${name}-${backupStamp(nowMs)}.db`);
+  const partial = `${dest}.partial`;
+  sweepInterruptedBackups(projectRoot, name, nowMs, home);
   let src = null;
   try {
     src = openDatabase2(dbPath, { readonly: true });
-    src.exec(`VACUUM INTO '${dest.replace(/'/g, "''")}'`);
+    src.exec(`VACUUM INTO '${partial.replace(/'/g, "''")}'`);
   } catch (err) {
+    discardPartial(partial);
     throw new DbBackupError(
       `VACUUM INTO failed for ${dbPath}: ${err instanceof Error ? err.message : String(err)}`
     );
@@ -1488,20 +1569,26 @@ function backupDb(projectRoot, dbPath, nowMs = Date.now(), home = homedir3()) {
     } catch {
     }
   }
-  if (!integrityOk(dest)) {
-    try {
-      unlinkSync(dest);
-    } catch {
-    }
+  if (!integrityOk(partial)) {
+    discardPartial(partial);
     throw new DbBackupError(
       `the backup of ${dbPath} FAILED its own integrity check and was deleted. A corrupt backup is worse than none \u2014 you only discover it when you need it.`
     );
   }
+  renameSync(partial, dest);
   pruneDbBackups(projectRoot, name, DEFAULT_RETENTION, home);
   const st = statSync(dest);
   return { db: name, path: dest, bytes: st.size, mtimeMs: st.mtimeMs };
 }
-function pruneDbBackups(projectRoot, dbName, keep = DEFAULT_RETENTION, home = homedir3()) {
+function discardPartial(partial) {
+  for (const path of [partial, `${partial}-journal`]) {
+    try {
+      rmSync4(path, { force: true });
+    } catch {
+    }
+  }
+}
+function pruneDbBackups(projectRoot, dbName, keep = DEFAULT_RETENTION, home) {
   const mine = listDbBackups(projectRoot, home).filter((b) => b.db === dbName);
   let removed = 0;
   for (const old of mine.slice(keep)) {
@@ -1513,7 +1600,7 @@ function pruneDbBackups(projectRoot, dbName, keep = DEFAULT_RETENTION, home = ho
   }
   return removed;
 }
-function backupBeforeSchemaChange(projectRoot, dbPath, onError, nowMs = Date.now(), home = homedir3()) {
+function backupBeforeSchemaChange(projectRoot, dbPath, onError, nowMs = Date.now(), home) {
   try {
     if (!existsSync5(dbPath)) return null;
     if (hasFreshDbBackup(projectRoot, dbPath, nowMs, home)) return null;
@@ -1523,7 +1610,7 @@ function backupBeforeSchemaChange(projectRoot, dbPath, onError, nowMs = Date.now
     return null;
   }
 }
-var DEFAULT_RETENTION, FRESH_WINDOW_MS, DbBackupError;
+var DEFAULT_RETENTION, FRESH_WINDOW_MS, DbBackupError, DbBackupBusyError, heldLocks;
 var init_db_backup = __esm({
   "src/db-backup.ts"() {
     "use strict";
@@ -1536,6 +1623,135 @@ var init_db_backup = __esm({
         this.name = "DbBackupError";
       }
     };
+    DbBackupBusyError = class extends DbBackupError {
+    };
+    heldLocks = /* @__PURE__ */ new Set();
+  }
+});
+
+// src/hooks/lib/hook-failure-signal.ts
+import { appendFileSync as appendFileSync2, mkdirSync as mkdirSync6, existsSync as existsSync6, renameSync as renameSync2, statSync as statSync2 } from "fs";
+import { join as join4, dirname as dirname6 } from "path";
+function resolveFailureLogPath() {
+  const explicit = process.env.MASSU_HOOK_FAILURE_LOG;
+  if (explicit) return explicit;
+  let dir = process.cwd();
+  for (let i = 0; i < 12; i++) {
+    if (existsSync6(join4(dir, ".massu")) || existsSync6(join4(dir, "massu.config.yaml"))) {
+      return join4(dir, ".massu", "hook-failures.jsonl");
+    }
+    const parent = dirname6(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return join4(process.cwd(), ".massu", "hook-failures.jsonl");
+}
+function moveFullLogAside(path) {
+  try {
+    if (statSync2(path).size >= MAX_FAILURE_LOG_BYTES) renameSync2(path, `${path}.1`);
+  } catch {
+  }
+}
+function recordHookFailure(hook, error, context) {
+  const record = {
+    hook,
+    error: error instanceof Error ? error.message : String(error),
+    stack: error instanceof Error ? error.stack?.split("\n").slice(0, 6).join("\n") : void 0,
+    context,
+    timestamp: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  let wroteSomething = false;
+  try {
+    const path = resolveFailureLogPath();
+    mkdirSync6(dirname6(path), { recursive: true });
+    moveFullLogAside(path);
+    appendFileSync2(path, JSON.stringify(record) + "\n", "utf-8");
+    wroteSomething = true;
+  } catch {
+  }
+  try {
+    process.stderr.write(
+      `[massu] HOOK FAILURE in ${hook}: ${record.error}
+[massu]   This is a bug in Massu, not in your code. See .massu/hook-failures.jsonl
+`
+    );
+    wroteSomething = true;
+  } catch {
+  }
+  try {
+    recordHookHealthRow(record);
+  } catch {
+  }
+  return wroteSomething;
+}
+function recordHookHealthRow(record) {
+  const { getMemoryDbToRecordFailure: getMemoryDbToRecordFailure2 } = (init_memory_db(), __toCommonJS(memory_db_exports));
+  const db = getMemoryDbToRecordFailure2();
+  try {
+    db.prepare(
+      `INSERT INTO hook_health (hook, error, context_json, occurred_at)
+       VALUES (?, ?, ?, ?)`
+    ).run(
+      record.hook,
+      record.error,
+      record.context ? JSON.stringify(record.context) : null,
+      record.timestamp
+    );
+  } finally {
+    db.close();
+  }
+}
+var MAX_FAILURE_LOG_BYTES;
+var init_hook_failure_signal = __esm({
+  "src/hooks/lib/hook-failure-signal.ts"() {
+    "use strict";
+    MAX_FAILURE_LOG_BYTES = 5 * 1024 * 1024;
+  }
+});
+
+// src/memory-upgrade.ts
+import { spawn } from "child_process";
+import { existsSync as existsSync7 } from "fs";
+import { dirname as dirname7, join as join5 } from "path";
+import { fileURLToPath } from "url";
+function mustNotUpgradeHere() {
+  return isServer || process.env.MASSU_HOOK_RUNTIME === "1";
+}
+function cliBundle(from) {
+  return [join5(from, "cli.js"), join5(from, "..", "cli.js")].find((p) => existsSync7(p));
+}
+function upgradeIsRunning(projectRoot, dbPath) {
+  try {
+    withDbBackupLock(projectRoot, dbPath, () => {
+    });
+    return false;
+  } catch (err) {
+    return err instanceof DbBackupBusyError;
+  }
+}
+function startMemoryUpgrade(projectRoot, dbPath, from = dirname7(fileURLToPath(import.meta.url))) {
+  if (started || upgradeIsRunning(projectRoot, dbPath)) return false;
+  try {
+    const cli = cliBundle(from);
+    if (!cli) throw new Error(`no cli.js beside or above ${from}`);
+    const env = { ...process.env };
+    delete env.MASSU_HOOK_RUNTIME;
+    spawn(process.execPath, [cli, "db", "migrate"], { cwd: projectRoot, env, detached: true, stdio: "ignore" }).on("error", (err) => recordHookFailure("memory-upgrade:spawn", err)).unref();
+    started = true;
+    return true;
+  } catch (err) {
+    recordHookFailure("memory-upgrade:spawn", err);
+    return false;
+  }
+}
+var isServer, started;
+var init_memory_upgrade = __esm({
+  "src/memory-upgrade.ts"() {
+    "use strict";
+    init_db_backup();
+    init_hook_failure_signal();
+    isServer = false;
+    started = false;
   }
 });
 
@@ -1635,77 +1851,6 @@ function ensureRuleCandidatesTable(db) {
 }
 var init_rule_candidate_store = __esm({
   "src/rule-candidate-store.ts"() {
-    "use strict";
-  }
-});
-
-// src/hooks/lib/hook-failure-signal.ts
-import { appendFileSync as appendFileSync2, mkdirSync as mkdirSync6, existsSync as existsSync6 } from "fs";
-import { join as join4, dirname as dirname6 } from "path";
-function resolveFailureLogPath() {
-  const explicit = process.env.MASSU_HOOK_FAILURE_LOG;
-  if (explicit) return explicit;
-  let dir = process.cwd();
-  for (let i = 0; i < 12; i++) {
-    if (existsSync6(join4(dir, ".massu")) || existsSync6(join4(dir, "massu.config.yaml"))) {
-      return join4(dir, ".massu", "hook-failures.jsonl");
-    }
-    const parent = dirname6(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return join4(process.cwd(), ".massu", "hook-failures.jsonl");
-}
-function recordHookFailure(hook, error, context) {
-  const record = {
-    hook,
-    error: error instanceof Error ? error.message : String(error),
-    stack: error instanceof Error ? error.stack?.split("\n").slice(0, 6).join("\n") : void 0,
-    context,
-    timestamp: (/* @__PURE__ */ new Date()).toISOString()
-  };
-  let wroteSomething = false;
-  try {
-    const path = resolveFailureLogPath();
-    mkdirSync6(dirname6(path), { recursive: true });
-    appendFileSync2(path, JSON.stringify(record) + "\n", "utf-8");
-    wroteSomething = true;
-  } catch {
-  }
-  try {
-    process.stderr.write(
-      `[massu] HOOK FAILURE in ${hook}: ${record.error}
-[massu]   This is a bug in Massu, not in your code. See .massu/hook-failures.jsonl
-`
-    );
-    wroteSomething = true;
-  } catch {
-  }
-  try {
-    recordHookHealthRow(record);
-  } catch {
-  }
-  return wroteSomething;
-}
-function recordHookHealthRow(record) {
-  const { getMemoryDb: getMemoryDb2 } = (init_memory_db(), __toCommonJS(memory_db_exports));
-  const db = getMemoryDb2();
-  try {
-    db.prepare(
-      `INSERT INTO hook_health (hook, error, context_json, occurred_at)
-       VALUES (?, ?, ?, ?)`
-    ).run(
-      record.hook,
-      record.error,
-      record.context ? JSON.stringify(record.context) : null,
-      record.timestamp
-    );
-  } finally {
-    db.close();
-  }
-}
-var init_hook_failure_signal = __esm({
-  "src/hooks/lib/hook-failure-signal.ts"() {
     "use strict";
   }
 });
@@ -1832,9 +1977,9 @@ var init_memory_embedder_tokenizer = __esm({
 });
 
 // src/memory-embedder.ts
-import { fileURLToPath } from "url";
-import { dirname as dirname7, join as join5 } from "path";
-import { existsSync as existsSync7 } from "fs";
+import { fileURLToPath as fileURLToPath2 } from "url";
+import { dirname as dirname8, join as join6 } from "path";
+import { existsSync as existsSync8 } from "fs";
 import { createRequire as createRequire3 } from "module";
 function getActiveEmbedModel() {
   return _activeModel;
@@ -1856,21 +2001,21 @@ function embeddingsDisabled() {
 }
 function resolveModelDir() {
   try {
-    let dir = dirname7(fileURLToPath(import.meta.url));
+    let dir = dirname8(fileURLToPath2(import.meta.url));
     let root = null;
     for (let i = 0; i < 8; i++) {
-      if (existsSync7(join5(dir, "package.json"))) {
+      if (existsSync8(join6(dir, "package.json"))) {
         root = dir;
         break;
       }
-      const parent = dirname7(dir);
+      const parent = dirname8(dir);
       if (parent === dir) break;
       dir = parent;
     }
     if (!root) return null;
     for (const rel of ["dist/embedder", "assets/embedder"]) {
-      const candidate = join5(root, rel);
-      if (existsSync7(join5(candidate, "model_quantized.onnx"))) return candidate;
+      const candidate = join6(root, rel);
+      if (existsSync8(join6(candidate, "model_quantized.onnx"))) return candidate;
     }
     return null;
   } catch {
@@ -1881,7 +2026,7 @@ function resolveWasmDir() {
   try {
     const req3 = createRequire3(import.meta.url);
     const main2 = req3.resolve(ORT_PKG);
-    return dirname7(main2);
+    return dirname8(main2);
   } catch {
     return null;
   }
@@ -1901,8 +2046,8 @@ async function getSession() {
       ort.env.wasm.proxy = false;
       ort.env.wasm.wasmPaths = wasmDir.endsWith("/") ? wasmDir : wasmDir + "/";
       _ortTensor = ort.Tensor;
-      const modelPath = join5(modelDir, "model_quantized.onnx");
-      const vocabPath = join5(modelDir, "vocab.txt");
+      const modelPath = join6(modelDir, "model_quantized.onnx");
+      const vocabPath = join6(modelDir, "vocab.txt");
       _vocab = loadVocab(vocabPath);
       const session = await ort.InferenceSession.create(modelPath, {
         executionProviders: ["wasm"],
@@ -2214,6 +2359,7 @@ __export(memory_db_exports, {
   getLastProcessedLine: () => getLastProcessedLine,
   getLatestSummaryRow: () => getLatestSummaryRow,
   getMemoryDb: () => getMemoryDb,
+  getMemoryDbToRecordFailure: () => getMemoryDbToRecordFailure,
   getMemoryMeta: () => getMemoryMeta,
   getObservabilityDbSize: () => getObservabilityDbSize,
   getRecentObservations: () => getRecentObservations,
@@ -2235,6 +2381,7 @@ __export(memory_db_exports, {
   migrateMemoryFilesFor4B: () => migrateMemoryFilesFor4B,
   migrateObservationEmbeddingChunks: () => migrateObservationEmbeddingChunks,
   migrateSharedMemoryFor5B: () => migrateSharedMemoryFor5B,
+  needsUpgrade: () => needsUpgrade,
   parsePlanProgress: () => parsePlanProgress,
   pruneOldConversationTurns: () => pruneOldConversationTurns,
   pruneOldObservations: () => pruneOldObservations,
@@ -2257,7 +2404,7 @@ __export(memory_db_exports, {
 });
 import { randomUUID } from "crypto";
 import { basename as basename2 } from "path";
-import { existsSync as existsSync8 } from "fs";
+import { existsSync as existsSync9 } from "fs";
 function sanitizeFts5Query(raw) {
   const trimmed = raw.trim();
   if (!trimmed) return '""';
@@ -2273,23 +2420,57 @@ function sanitizeFts5QueryOr(raw) {
 }
 function getMemoryDb() {
   const dbPath = getResolvedPaths().memoryDbPath;
-  const preExisting = existsSync8(dbPath);
+  const preExisting = existsSync9(dbPath);
+  const db = openMemoryFile(dbPath);
+  if (preExisting && needsUpgrade(db)) {
+    if (mustNotUpgradeHere()) startMemoryUpgrade(getProjectRoot(), dbPath);
+    else upgradeMemoryDb(db, dbPath);
+    return db;
+  }
+  initMemorySchema(db);
+  return db;
+}
+function getMemoryDbToRecordFailure() {
+  const db = openMemoryFile(getResolvedPaths().memoryDbPath);
+  if (!holdsMemory(db)) initMemorySchema(db);
+  return db;
+}
+function openMemoryFile(dbPath) {
   const db = openDatabase2(dbPath);
   db.pragma("journal_mode = WAL");
   db.pragma("foreign_keys = ON");
-  const onDisk = db.pragma("user_version", { simple: true });
-  if (preExisting && onDisk !== MEMORY_SCHEMA_VERSION) {
+  return db;
+}
+function holdsMemory(db) {
+  return db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sessions'").get() !== void 0;
+}
+function needsUpgrade(db) {
+  return memorySchemaVersionOf(db) < MEMORY_SCHEMA_VERSION && holdsMemory(db);
+}
+function memorySchemaVersionOf(db) {
+  return db.pragma("user_version", { simple: true });
+}
+function upgradeMemoryDb(db, dbPath) {
+  let entered = false;
+  const upgrade = () => {
+    entered = true;
+    if (!needsUpgrade(db)) return;
+    const onDisk = memorySchemaVersionOf(db);
     backupBeforeSchemaChange(
       getProjectRoot(),
       dbPath,
       (err) => recordHookFailure("memory-db:pre-ddl-backup", err, { dbPath, onDisk })
     );
+    initMemorySchema(db);
+  };
+  try {
+    withDbBackupLock(getProjectRoot(), dbPath, upgrade);
+  } catch (err) {
+    if (err instanceof DbBackupBusyError) return;
+    if (entered) throw err;
+    recordHookFailure("memory-db:upgrade-lock", err, { dbPath });
+    upgrade();
   }
-  initMemorySchema(db);
-  if (onDisk !== MEMORY_SCHEMA_VERSION) {
-    db.pragma(`user_version = ${MEMORY_SCHEMA_VERSION}`);
-  }
-  return db;
 }
 function pruneToolCostEvents(db) {
   const result = db.prepare(
@@ -2470,6 +2651,13 @@ function migrateAuditLogCheckExtension(db) {
   }
 }
 function initMemorySchema(db) {
+  if (memorySchemaVersionOf(db) > MEMORY_SCHEMA_VERSION) return;
+  createMemorySchema(db);
+  if (memorySchemaVersionOf(db) < MEMORY_SCHEMA_VERSION) {
+    db.pragma(`user_version = ${MEMORY_SCHEMA_VERSION}`);
+  }
+}
+function createMemorySchema(db) {
   db.exec(`
     -- Sessions table (linked to Claude Code session IDs)
     CREATE TABLE IF NOT EXISTS sessions (
@@ -4189,6 +4377,7 @@ var init_memory_db = __esm({
     init_memory_vector();
     init_timestamps();
     init_db_backup();
+    init_memory_upgrade();
     init_rule_delivery();
     init_rule_candidate_store();
     init_hook_failure_signal();
@@ -4250,15 +4439,15 @@ init_hook_failure_signal();
 // src/lib/safe-write.ts
 import {
   writeFileSync as writeFileSync3,
-  renameSync,
-  openSync as openSync2,
+  renameSync as renameSync3,
+  openSync as openSync3,
   fsyncSync as fsyncSync2,
-  closeSync as closeSync2,
-  existsSync as existsSync9,
+  closeSync as closeSync3,
+  existsSync as existsSync10,
   realpathSync,
   unlinkSync as unlinkSync2,
   accessSync as accessSync2,
-  statSync as statSync2,
+  statSync as statSync3,
   chmodSync as chmodSync3,
   constants
 } from "fs";
@@ -4271,7 +4460,7 @@ function isSameRealPath(a, b) {
 }
 
 // src/hooks/lib/is-direct-invocation.ts
-import { fileURLToPath as fileURLToPath2, pathToFileURL } from "url";
+import { fileURLToPath as fileURLToPath3, pathToFileURL } from "url";
 function isDirectInvocation(moduleUrl) {
   const entry = process.argv[1];
   if (!entry) return false;
@@ -4281,7 +4470,7 @@ function isDirectInvocation(moduleUrl) {
     return false;
   }
   try {
-    return isSameRealPath(fileURLToPath2(moduleUrl), entry);
+    return isSameRealPath(fileURLToPath3(moduleUrl), entry);
   } catch {
     return false;
   }

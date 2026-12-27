@@ -21,7 +21,8 @@ import { existsSync } from 'fs';
 import { getConfig, getResolvedPaths, getProjectRoot } from './config.ts';
 import { float32ToBlob } from './memory-vector.ts';
 import { nowIso } from './lib/timestamps.ts';
-import { backupBeforeSchemaChange } from './db-backup.ts';
+import { backupBeforeSchemaChange, withDbBackupLock, DbBackupBusyError } from './db-backup.ts';
+import { mustNotUpgradeHere, startMemoryUpgrade } from './memory-upgrade.ts';
 // Layer 2: the funnel-telemetry cap. Trims TELEMETRY only and announces the trim —
 // learned rules live under the lease/ack contract and are never dropped.
 import { capTelemetry, migrateRuleDelivery } from './rule-delivery.ts';
@@ -115,28 +116,79 @@ export function getMemoryDb(): Database.Database {
   // backup fires only when the schema is genuinely about to change, which is exactly
   // when the risk exists.
   const preExisting = existsSync(dbPath);
+  const db = openMemoryFile(dbPath);
 
-  const db = openDatabase(dbPath);
-  db.pragma('journal_mode = WAL');
-  db.pragma('foreign_keys = ON');
-
-  const onDisk = db.pragma('user_version', { simple: true }) as number;
-  if (preExisting && onDisk !== MEMORY_SCHEMA_VERSION) {
-    // Fail-OPEN (a failed backup must never take the user's session down) but LOUD
-    // (G-2: broken may never be quiet). Every existing database has user_version 0, so
-    // the first open after this ships takes one backup — correctly: those databases
-    // have never had one.
-    backupBeforeSchemaChange(getProjectRoot(), dbPath, (err) =>
-      recordHookFailure('memory-db:pre-ddl-backup', err, { dbPath, onDisk }),
-    );
+  if (preExisting && needsUpgrade(db)) {
+    if (mustNotUpgradeHere()) startMemoryUpgrade(getProjectRoot(), dbPath);
+    else upgradeMemoryDb(db, dbPath);
+    return db;
   }
 
   initMemorySchema(db);
-
-  if (onDisk !== MEMORY_SCHEMA_VERSION) {
-    db.pragma(`user_version = ${MEMORY_SCHEMA_VERSION}`);
-  }
   return db;
+}
+
+/**
+ * The memory database for a `hook_health` row: whatever layout is on disk, never upgraded.
+ *
+ * A failed upgrade is itself recorded as a hook failure. If recording opened the database with
+ * getMemoryDb(), it would find the old layout, start the same upgrade, fail and record again.
+ */
+export function getMemoryDbToRecordFailure(): Database.Database {
+  const db = openMemoryFile(getResolvedPaths().memoryDbPath);
+  if (!holdsMemory(db)) initMemorySchema(db);
+  return db;
+}
+
+function openMemoryFile(dbPath: string): Database.Database {
+  const db = openDatabase(dbPath);
+  db.pragma('journal_mode = WAL');
+  db.pragma('foreign_keys = ON');
+  return db;
+}
+
+/** A file with no `sessions` table holds no memory, so there is nothing in it to lose. */
+function holdsMemory(db: Database.Database): boolean {
+  return db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sessions'").get() !== undefined;
+}
+
+/** Older layout AND something in it to lose. */
+export function needsUpgrade(db: Database.Database): boolean {
+  return memorySchemaVersionOf(db) < MEMORY_SCHEMA_VERSION && holdsMemory(db);
+}
+
+function memorySchemaVersionOf(db: Database.Database): number {
+  return db.pragma('user_version', { simple: true }) as number;
+}
+
+/**
+ * Back up, then change the layout, as the only process doing so.
+ *
+ * When another process is already on it, this one uses the layout it finds: every layout
+ * change so far only adds tables and columns, so what worked before keeps working.
+ */
+function upgradeMemoryDb(db: Database.Database, dbPath: string): void {
+  let entered = false;
+  const upgrade = (): void => {
+    entered = true;
+    if (!needsUpgrade(db)) return; // finished by another process while we opened it
+    const onDisk = memorySchemaVersionOf(db);
+    // Fail-OPEN (a failed backup must never take the user's session down) but LOUD
+    // (G-2: broken may never be quiet).
+    backupBeforeSchemaChange(getProjectRoot(), dbPath, (err) =>
+      recordHookFailure('memory-db:pre-ddl-backup', err, { dbPath, onDisk }),
+    );
+    initMemorySchema(db);
+  };
+  try {
+    withDbBackupLock(getProjectRoot(), dbPath, upgrade);
+  } catch (err) {
+    if (err instanceof DbBackupBusyError) return;
+    if (entered) throw err; // the upgrade ran and failed: not a lock problem, never run twice
+    // The lock itself is unavailable (an unwritable home). Same rule as a failed backup.
+    recordHookFailure('memory-db:upgrade-lock', err, { dbPath });
+    upgrade();
+  }
 }
 
 /**
@@ -414,6 +466,20 @@ export function migrateAuditLogCheckExtension(db: Database.Database): void {
 }
 
 export function initMemorySchema(db: Database.Database): void {
+  // A database stamped by a NEWER massu (another install on this machine) is used as it is.
+  // Changing it could undo the newer layout, and stamping it back down would make the two
+  // versions take a full backup each time they alternate. The rule lives here, in the only
+  // function that lays out this database, so no way of opening it can skip it.
+  if (memorySchemaVersionOf(db) > MEMORY_SCHEMA_VERSION) return;
+  createMemorySchema(db);
+  // Stamped here, next to the DDL, so a database can never have this layout and an older stamp
+  // (which would cost it a full backup on its next open). Never stamped down.
+  if (memorySchemaVersionOf(db) < MEMORY_SCHEMA_VERSION) {
+    db.pragma(`user_version = ${MEMORY_SCHEMA_VERSION}`);
+  }
+}
+
+function createMemorySchema(db: Database.Database): void {
   db.exec(`
     -- Sessions table (linked to Claude Code session IDs)
     CREATE TABLE IF NOT EXISTS sessions (

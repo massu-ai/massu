@@ -10,6 +10,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > redistributed under the **Apache License 2.0**. Full license + NOTICE:
 > `packages/core/assets/embedder/MODEL-LICENSE`.
 
+## [2.7.1] - 2026-12-26
+
+### Added
+
+- **Prices for the newest Claude models**: Opus 5.6, Fable 5.2, Mythos 5.2 and Sonnet 5.6. Sessions on
+  these models showed no cost. They are priced from their transcripts at the end of your next sessions.
+  To correct what the cloud dashboard already shows, run `massu sync --history` once.
+
+### Fixed
+
+- **Interrupted backups no longer fill the disk.** When a backup was cut off, its incomplete file stayed
+  and the next hook started another. A backup now counts only after it is checked, and the next one
+  removes what an interrupted one left.
+- **A hook no longer copies a large database.** A schema upgrade runs in a separate process, so it is not
+  cut off by the hook's time limit. You can also start it with `massu db migrate`.
+- **A failed backup no longer starts the upgrade over.** One failure used to write about 1,200 log entries.
+- **The hook failure log has a size limit.** At 5 MB it becomes the one older copy and a new log starts.
+- **A price update keeps the costs you already have.** A session whose transcript was deleted keeps its
+  measured cost.
+- **A database written by a newer Massu is left as it is** instead of being changed by an older one.
+
 ## [2.7.0] - 2026-12-23
 
 ### Added

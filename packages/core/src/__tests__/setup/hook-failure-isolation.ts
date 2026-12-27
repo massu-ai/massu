@@ -32,13 +32,23 @@
  * instead would let a stale or hostile environment point the log back into the repo.
  */
 
-import { mkdtempSync } from 'fs';
+import { randomUUID } from 'crypto';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { join, sep } from 'path';
+import { inject } from 'vitest';
 
-// One directory per worker process. `mkdtempSync` appends six random characters to the
-// prefix itself, so there is no template to get wrong — unlike shell `mktemp -t`, where
-// omitting the X's works on macOS and is fatal on Linux CI.
-const dir = mkdtempSync(join(tmpdir(), 'massu-hook-failures-'));
+// The directory belongs to the RUN (`run-scratch-dir.ts` makes and removes it). Each test
+// file only gets its own file name inside it, so nothing is created here to clean up.
+const dir = inject('massuRunScratchDir');
+if (!dir?.startsWith(tmpdir() + sep)) {
+  throw new Error(
+    `[hook-failure-isolation] expected a run scratch directory under ${tmpdir()}, got `
+      + `${String(dir)}. Is setup/run-scratch-dir.ts still listed in globalSetup?`,
+  );
+}
 
-process.env.MASSU_HOOK_FAILURE_LOG = join(dir, 'hook-failures.jsonl');
+process.env.MASSU_HOOK_FAILURE_LOG = join(dir, `${randomUUID()}.jsonl`);
+
+// The same for database backups: a test that opens an old-layout database, or runs a hook that
+// does, must not put a copy of it in the real `~/.massu/db-backups`.
+process.env.MASSU_DB_BACKUPS_DIR = join(dir, `db-backups-${randomUUID()}`);

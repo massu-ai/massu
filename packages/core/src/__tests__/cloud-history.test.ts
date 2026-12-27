@@ -3,6 +3,9 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import Database from 'better-sqlite3';
+import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 
 vi.mock('../config.ts', async (orig) => ({
   ...(await orig<typeof import('../config.ts')>()),
@@ -12,8 +15,9 @@ vi.mock('../config.ts', async (orig) => ({
   })),
 }));
 
-import { initMemorySchema, createSession, addUserPrompt, addObservation, enqueueSyncPayload, setMemoryMeta, markUnsent } from '../memory-db.ts';
+import { initMemorySchema, createSession, addUserPrompt, addObservation, enqueueSyncPayload, getMemoryMeta, setMemoryMeta, markUnsent, releaseMetaLease, tryAcquireMetaLease } from '../memory-db.ts';
 import { uploadHistory } from '../cloud-history.ts';
+import { updateSessionCost } from '../cost-reprice.ts';
 import { CLOUD_SYNC_REFUSAL_KEY, drainSyncQueue, readCloudSyncRefusal } from '../cloud-sync.ts';
 
 type Body = { sessions?: Array<{ local_session_id: string; summary?: string }>; observations?: Array<{ session_id: string; content: string }> };
@@ -59,6 +63,32 @@ describe('uploading past sessions', () => {
     expect(bodies.flatMap((b) => b.observations ?? [])).toHaveLength(200);
     // The server can link an observation only to a session it has been sent.
     for (const b of bodies) expect(b.sessions!.map((s) => s.local_session_id)).toEqual(['big']);
+  });
+
+  it('a session priced under an older price list is priced again before it is sent', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'history-price-'));
+    try {
+      session('s1');
+      const file = join(dir, 's1.jsonl');
+      writeFileSync(file, JSON.stringify({ type: 'assistant', timestamp: '2026-12-24T10:00:00Z', message: {
+        role: 'assistant', id: 'a', model: 'claude-opus-5-6', content: [], usage: { input_tokens: 1_000_000, output_tokens: 0 } } }) + '\n');
+      await updateSessionCost(db, 's1', file, () => {});
+      // What the version before the price was added stored: the tokens and the day, and no cost.
+      db.exec(`UPDATE session_costs SET pricing_version = pricing_version - 1, cost_status = 'unknown', estimated_cost_usd = 0;
+               UPDATE session_cost_days SET cost_usd = 0`);
+      // Another run holds the session, so it goes as it is and stays marked for the next upload.
+      tryAcquireMetaLease(db, 'session_end_lease:s1', 600);
+      await run({ findTranscript: () => file });
+      releaseMetaLease(db, 'session_end_lease:s1');
+      expect(getMemoryMeta(db, 'cloud_unsent:s1')).not.toBeNull();
+      bodies.length = 0;
+
+      await run({ findTranscript: () => file });
+      expect(getMemoryMeta(db, 'cloud_unsent:s1')).toBeNull();
+      expect(bodies[0].sessions).toMatchObject([{ local_session_id: 's1', cost_status: 'priced', estimated_cost: 4 }]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('a dry run sends nothing', async () => {

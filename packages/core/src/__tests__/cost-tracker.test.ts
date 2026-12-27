@@ -123,6 +123,23 @@ describe('cost-tracker', () => {
       expect(dated.costUsd).toBeCloseTo(3, 6);
     });
 
+    it.each([
+      // input + output + cache read + 1h cache write, 1M tokens each; then fast-mode input
+      ['claude-opus-5-6', 4 + 20 + 0.2 + 8, 8],
+      ['claude-fable-5-2', 8 + 40 + 0.2 + 16, 16],
+      ['claude-mythos-5-2', 8 + 40 + 0.2 + 16, 16],
+      ['claude-sonnet-5-6', 2 + 10 + 0.1 + 4, 2], // no fast mode: the ordinary price
+    ])('%s: published rates', (model, all, fastInput) => {
+      const M = 1_000_000;
+      const out = costTranscriptEntries([response('n', model, {
+        input_tokens: M, output_tokens: M, cache_read_input_tokens: M, cache_creation_input_tokens: M,
+        cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: M },
+      })]);
+      expect(out.costUsd).toBeCloseTo(all, 6);
+      const fast = costTranscriptEntries([response('q', model, { input_tokens: M, speed: 'fast' })]);
+      expect(fast.costUsd).toBeCloseTo(fastInput, 6);
+    });
+
     it('Haiku 5.5 over 100K prompt tokens pays the higher rates', () => {
       const out = costTranscriptEntries([response('h', 'claude-haiku-5-5', { input_tokens: 150_000 })]);
       expect(out.costUsd).toBeCloseTo(0.075, 9); // 0.15M x $0.50, not x $0.10

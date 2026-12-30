@@ -30,6 +30,9 @@ import { dirname, join } from 'path';
 /** Schema version of `repos.json` (bump only on a breaking shape change). */
 export const REPOS_REGISTRY_VERSION = 1;
 
+/** A `repo_id` may become a path/lookup key only if it is UUID-shaped (B-09/H5). */
+const REPO_ID_RE = /^[0-9a-f-]{36}$/;
+
 /** One registered repo. `pubkey_fingerprint` is the TOFU-pinned local-share key. */
 export interface RepoRegistryEntry {
   repo_id: string;
@@ -91,9 +94,51 @@ export function findRepoById(home: string, repoId: string): RepoRegistryEntry | 
   return readReposRegistry(home).repos.find((e) => e.repo_id === repoId) ?? null;
 }
 
-/** Look up a registered repo by its display label, or `null`. */
-export function findRepoByLabel(home: string, label: string): RepoRegistryEntry | null {
-  return readReposRegistry(home).repos.find((e) => e.label === label) ?? null;
+/**
+ * Every registered repo `name` can mean, other than this repo itself: the one with that
+ * `repo_id`, else ALL with that label. The id is the identity; a label is only a name, and
+ * two projects may share it. More than one result means "not named clearly enough": a
+ * caller must say so ({@link describeRepoChoice}), never take the first.
+ */
+export function findReposByName(home: string, name: string, ownRepoId: string | null = null): RepoRegistryEntry[] {
+  const others = readReposRegistry(home).repos.filter((e) => e.repo_id !== ownRepoId && REPO_ID_RE.test(e.repo_id));
+  const byId = others.filter((e) => e.repo_id === name);
+  return byId.length > 0 ? byId : others.filter((e) => e.label === name);
+}
+
+/** Text from elsewhere, for a terminal: control, direction and other invisible characters appear as escapes. */
+export function visible(text: string): string {
+  return text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (c) => `\\u{${c.codePointAt(0)!.toString(16)}}`);
+}
+
+/** The text for a `name` that fits several repos, for a person at the command line: which ones, and how to name the one meant. */
+export function describeRepoChoice(name: string, repos: RepoRegistryEntry[]): string {
+  return [
+    `${visible(JSON.stringify(name))} fits ${repos.length} projects, so none was chosen. Use the id of the one you mean:`,
+    ...repos.map((e) => {
+      const seen = typeof e.last_seen_path === 'string' ? `last seen at ${visible(JSON.stringify(e.last_seen_path))}` : 'path not known';
+      return `  ${e.repo_id}  (${seen})`;
+    }),
+  ].join('\n');
+}
+
+/**
+ * The repos that `memory.share.subscribe` names. An entry is a label or a `repo_id`; a label
+ * that fits several repos selects none of them and is returned in `unclear` with its matches.
+ */
+export function resolveSubscriptions(
+  subscribe: string[],
+  ownRepoId: string | null,
+  home: string = homedir(),
+): { repos: RepoRegistryEntry[]; unclear: Array<{ name: string; matches: RepoRegistryEntry[] }> } {
+  const repos: RepoRegistryEntry[] = [];
+  const unclear: Array<{ name: string; matches: RepoRegistryEntry[] }> = [];
+  for (const name of subscribe) {
+    const matches = findReposByName(home, name, ownRepoId);
+    if (matches.length === 1) repos.push(matches[0]);
+    else if (matches.length > 1) unclear.push({ name, matches });
+  }
+  return { repos, unclear };
 }
 
 /**

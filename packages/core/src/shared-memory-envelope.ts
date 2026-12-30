@@ -86,6 +86,26 @@ export interface SharedMemoryEnvelope extends UnsignedSharedMemoryEnvelope, Sign
   _signature_pubkey_fingerprint: string;
 }
 
+/** True when a record has every field, each of its type. What a file holds is not known before. */
+export function isWellFormedRecord(r: unknown): r is SharedMemoryRecord {
+  if (!r || typeof r !== 'object') return false;
+  const o = r as Record<string, unknown>;
+  return (
+    typeof o.record_hash === 'string' &&
+    typeof o.type === 'string' &&
+    typeof o.title === 'string' &&
+    typeof o.detail === 'string' &&
+    typeof o.importance === 'number' &&
+    typeof o.created_at_epoch === 'number' &&
+    (o.superseded_by_hash === null || typeof o.superseded_by_hash === 'string')
+  );
+}
+
+/** The identity of an envelope: the hash of all its bytes. It names the file, and what was read. */
+export function envelopeContentHash(env: SharedMemoryEnvelope): string {
+  return createHash('sha256').update(JSON.stringify(env), 'utf-8').digest('hex');
+}
+
 /**
  * The canonical serialization the signature covers, byte-identical to what
  * {@link verifyEd25519SignedEnvelope} reconstructs. Building it HERE (rather than

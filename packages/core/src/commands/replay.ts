@@ -14,8 +14,11 @@ const WHAT_IS_UPLOADED = (endpoint: string): string =>
   - the assistant's replies, cut at 10,000 characters
   - a summary of each tool call (up to 200 characters; a short input is sent whole), not its output
 Who can read it: you and your organization's owner.
-What every member of your organization can read, with or without Replay: the session's summary,
-  which is up to the first 500 characters of your first message, and the session's observations.
+What the same two people can read, with or without Replay: the session's summary, which is up to
+  the first 500 characters of your first message, and the session's observations. Every member of
+  your organization can read its project, times, turns, tokens, cost and the names of the tools used.
+  Team insights, the weekly digest and the onboarding guide show file paths and short excerpts from
+  observations to the owner only.
   Cloud sync uploads these. Replay off and replay delete do not remove them.
 How long: each conversation is deleted automatically after 30 days.
 Encryption: conversations are stored encrypted. Massu's server holds the key, so this protects

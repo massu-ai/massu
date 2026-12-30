@@ -1,11 +1,12 @@
 // Copyright (c) 2026 Massu. All rights reserved.
 // Licensed under BSL 1.1 - see LICENSE file for details.
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { writeFileSync, mkdirSync, rmSync, existsSync } from 'fs';
 import { resolve } from 'path';
 import { tmpdir } from 'os';
 import { getConfig, resetConfig } from '../config.ts';
+import { runValidateConfig } from '../commands/doctor.ts';
 
 /**
  * PP0-003: Config parsing tests for new analytics, governance,
@@ -243,7 +244,8 @@ security:
   });
 
   describe('Team config', () => {
-    it('parses team settings with expertise weights', () => {
+    // `team.privacy` was accepted and read by nothing; it is gone. A config that still has it loads.
+    it('parses team settings with expertise weights and drops the former privacy block', () => {
       writeConfig(`
 project:
   name: test
@@ -266,8 +268,25 @@ team:
       expect(config.team!.developer_id).toBe('dev-123');
       expect(config.team!.expertise_weights!.session).toBe(30);
       expect(config.team!.expertise_weights!.observation).toBe(15);
-      expect(config.team!.privacy!.share_code_snippets).toBe(true);
-      expect(config.team!.privacy!.share_observations).toBe(false);
+      expect(config.team!.share_by_default).toBe(true);
+      expect(config.team).not.toHaveProperty('privacy');
+    });
+
+    it('validate-config says that a former privacy block has no effect', async () => {
+      const lines: string[] = [];
+      const log = vi.spyOn(console, 'log').mockImplementation((l: string) => void lines.push(l));
+      const check = async (team: string): Promise<string> => {
+        lines.length = 0;
+        writeConfig(`project:\n  name: test\ntoolPrefix: massu\nframework:\n  type: typescript\n${team}`);
+        await runValidateConfig();
+        return lines.join('\n');
+      };
+      try {
+        expect(await check('team:\n  privacy:\n    share_observations: false\n')).toMatch(/team\.privacy has no effect/);
+        expect(await check('team:\n  enabled: true\n')).toContain('massu.config.yaml is valid');
+      } finally {
+        log.mockRestore();
+      }
     });
 
     it('returns defaults for minimal team config', () => {
@@ -283,7 +302,6 @@ team:
       expect(config.team!.developer_id).toBe('auto');
       expect(config.team!.share_by_default).toBe(false);
       expect(config.team!.expertise_weights).toBeUndefined();
-      expect(config.team!.privacy).toBeUndefined();
     });
   });
 

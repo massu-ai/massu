@@ -97,13 +97,15 @@ Example response:
 }
 ```
 
+`summary` is filled in for the key holder's own sessions, and for every session when the key belongs to the organization's owner. For any other session it is `null`.
+
 #### Get Session Details
 
 ```http
 GET /v1/sessions/:session_id
 ```
 
-Returns full session data including turns, observations, and analysis.
+Returns the session's data. `summary` and `observations` are filled in when the key belongs to the session's author or the organization's owner; for anyone else `summary` is `null` and `observations` is empty.
 
 ### Quality Scores
 
@@ -241,7 +243,7 @@ Example response:
 GET /v1/security/heatmap
 ```
 
-Returns a per-file heatmap of risk findings aggregated across sessions.
+Returns a per-file heatmap of risk findings aggregated across the key holder's own sessions, or across everyone's when the key belongs to the organization's owner.
 
 ### Team
 

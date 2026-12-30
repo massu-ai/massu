@@ -191,10 +191,6 @@ team:
   expertise_weights:
     session: 20
     observation: 10
-  privacy:
-    share_file_paths: true
-    share_code_snippets: false
-    share_observations: true
 regression:
   test_runner: npm test
   test_patterns:
@@ -337,6 +333,7 @@ memory:
     #   (opt-in #2). Default [] — import nothing. There is no `all`: you name each
     #   repo you trust, or you trust none.
     #   Example: subscribe: ["massu", "my_other_project"]
+    #   When two repos have the same label, use the id that `massu memory review` shows.
     subscribe: []
 
   # --- 4B file-writer (plan-living-memory-slice-4-one-source-of-truth / WS3) ---

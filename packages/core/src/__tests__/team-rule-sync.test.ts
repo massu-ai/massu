@@ -171,6 +171,14 @@ describe('pullTeamPromotions — drops', () => {
     expect(existsSync(sidecar('a'.repeat(16)))).toBe(false);
   });
 
+  it('an envelope whose signed fields cannot be sorted is dropped', async () => {
+    const envelope = { ...envelopeFor(ORG, [promo()]), _signature_payload_keys: [{ toString: 1, valueOf: 1 }, 'a'] };
+    const res = await pullTeamPromotions(db, { ...BASE, fetchImpl: fakeFetch(envelope), projectRoot });
+    expect(res.materialized).toBe(0);
+    expect(res.dropped_unverified).toBeGreaterThan(0);
+    expect(existsSync(sidecar('a'.repeat(16)))).toBe(false);
+  });
+
   it('a wrong-org envelope is dropped', async () => {
     const res = await pullTeamPromotions(db, { ...BASE, fetchImpl: fakeFetch(envelopeFor('org-OTHER', [promo()])), projectRoot });
     expect(res.materialized).toBe(0);

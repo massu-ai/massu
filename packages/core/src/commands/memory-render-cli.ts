@@ -22,7 +22,7 @@ import { verifyAuthorship, renderKeyExists, extractRenderMac } from '../memory-a
 import { readMemoryFileFrontmatter } from '../memory-file-ingest.ts';
 import { stripFrontmatter } from '../memory-renderer.ts';
 import { tombstone } from '../memory-tombstones.ts';
-import { restoreBackup, listBackups } from '../memory-backup.ts';
+import { restoreBackup, listBackups, listOlderBackups, olderBackupsRoot } from '../memory-backup.ts';
 import {
   readMemoryIndex,
   renderRegion,
@@ -254,18 +254,29 @@ export function memoryUnrender(
   return { exitCode: 0, output: lines.join('\n') };
 }
 
+/** The backups that do not say which project they came from, or nothing when there are none. */
+function olderBackupLines(home: string): string[] {
+  const older = listOlderBackups(home);
+  if (older.length === 0) return [];
+  return [
+    '',
+    `Older backups, project not certain, in ${olderBackupsRoot(home)}:`,
+    ...older.map((b) => `  ${b.stamp}  ${readdirSync(b.dir).length} file(s)`),
+    'To look inside one first:  massu memory restore --from <name> --dry-run',
+  ];
+}
+
 /** B-11 — `massu memory restore`. */
 export function memoryRestore(
   memoryDir: string,
   opts: { from?: string; dryRun?: boolean; home?: string } = {}
 ): CliResult {
   const home = opts.home ?? homedir();
-  const backups = listBackups(home);
-  if (backups.length === 0) {
-    return { exitCode: 1, output: 'No backups exist yet. Nothing to restore.' };
-  }
-
   try {
+    if (!opts.from && listBackups(memoryDir, home).length === 0) {
+      const none = 'There are no backups of this memory directory yet. Nothing was restored.';
+      return { exitCode: 1, output: [none, ...olderBackupLines(home)].join('\n') };
+    }
     const r = restoreBackup(memoryDir, { ...opts, home });
     const lines = [
       r.dryRun
@@ -277,8 +288,10 @@ export function memoryRestore(
       lines.push('', 'These files exist now but are NOT in the backup. Massu left them alone:');
       for (const f of r.presentButNotInBackup) lines.push(`  ${f}`);
     }
+    if (r.dryRun) lines.push(...olderBackupLines(home));
     return { exitCode: 0, output: lines.join('\n') };
   } catch (err) {
-    return { exitCode: 1, output: `Restore failed, nothing changed: ${(err as Error).message}` };
+    const failed = `Restore failed, nothing changed: ${(err as Error).message}`;
+    return { exitCode: 1, output: [failed, ...olderBackupLines(home)].join('\n') };
   }
 }

@@ -207,7 +207,7 @@ else
       uncheckable "memory database could not be opened or queried: $DB_OBS"
       DB_STATUS="unreadable"
     elif [ "$DB_STATUS" != "ok" ]; then
-      degrade "PRAGMA integrity_check FAILED: $DB_STATUS — the memory database is CORRUPT. Restore with: massu db restore --latest memory"
+      degrade "PRAGMA integrity_check FAILED: $DB_STATUS — the memory database is CORRUPT. STOP and ask the operator before restoring anything: the newest backup may be old or from another project."
     fi
   fi
 fi

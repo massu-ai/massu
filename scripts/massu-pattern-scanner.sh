@@ -84,6 +84,7 @@ fi
 pass() { echo -e "  ${GREEN}PASS${NC}: $1"; }
 fail() { echo -e "  ${RED}FAIL${NC}: $1"; VIOLATIONS=$((VIOLATIONS + 1)); }
 warn() { echo -e "  ${YELLOW}WARN${NC}: $1"; }
+info() { echo "        $1"; }
 
 # ast_present <file> <symbol> [kind] [min-count]
 #   Exit 0 iff <symbol> occurs as REAL CODE in <file> (per <kind>), NOT merely as text in a

@@ -255,7 +255,8 @@ var init_config_memory_schema = __esm({
       // ⛔ BOTH switches default OFF, and OFF means NOTHING EXISTS — no registry, no
       // keys, no inbox, no behavioural difference. Two INDEPENDENT opt-ins:
       //   • enabled   — may this repo EXPORT its shareable decisions? (opt-in #1)
-      //   • subscribe — which repo LABELS may this repo IMPORT from? (opt-in #2)
+      //   • subscribe — which repo LABELS may this repo IMPORT from? (opt-in #2) A repo's id
+      //     works too, and is needed when two repos have the same label.
       // `subscribe: []` means import NOTHING. There is deliberately NO `subscribe: all`
       // — a repo you never named is a repo Massu never reads from.
       share: z.object({
@@ -570,11 +571,6 @@ var init_config = __esm({
       expertise_weights: z2.object({
         session: z2.number().default(20),
         observation: z2.number().default(10)
-      }).optional(),
-      privacy: z2.object({
-        share_file_paths: z2.boolean().default(true),
-        share_code_snippets: z2.boolean().default(false),
-        share_observations: z2.boolean().default(true)
       }).optional()
     }).optional();
     RegressionConfigSchema = z2.object({
@@ -1440,61 +1436,276 @@ var init_timestamps = __esm({
   }
 });
 
-// src/db-backup.ts
+// src/lib/safe-write.ts
 import {
-  existsSync as existsSync5,
-  mkdirSync as mkdirSync5,
-  readdirSync,
-  statSync,
-  unlinkSync,
-  copyFileSync,
-  rmSync as rmSync4,
+  writeFileSync as writeFileSync3,
   renameSync,
   openSync as openSync2,
-  readSync,
-  closeSync as closeSync2
+  fsyncSync as fsyncSync2,
+  closeSync as closeSync2,
+  existsSync as existsSync5,
+  realpathSync,
+  unlinkSync,
+  accessSync as accessSync2,
+  statSync,
+  chmodSync as chmodSync3,
+  constants
 } from "fs";
-import { resolve as resolve3, join as join3, basename, dirname as dirname5, isAbsolute } from "path";
+import { dirname as dirname5, resolve as resolve3, relative, isAbsolute, basename, sep } from "path";
+function assertContainedIn(rootDir, candidate, opts = {}) {
+  if (candidate.includes("\0")) {
+    throw new PathEscapeError("path contains a NUL byte");
+  }
+  const root = resolve3(rootDir);
+  const abs = resolve3(root, candidate);
+  if (!opts.allowNested) {
+    const rel = relative(root, abs);
+    if (rel.includes(sep)) {
+      throw new PathEscapeError(`path must be a plain basename inside ${root}: ${candidate}`);
+    }
+  }
+  const base = basename(abs);
+  const stem = base.replace(/\.[^.]*$/, "").toLowerCase();
+  if (RESERVED_DEVICE_NAMES.has(stem)) {
+    throw new PathEscapeError(`reserved device name: ${base}`);
+  }
+  if (!isContainedIn(root, abs)) {
+    throw new PathEscapeError(`path escapes ${root}: ${candidate}`);
+  }
+  return abs;
+}
+function isSameRealPath(a, b) {
+  try {
+    return realpathSync(a) === realpathSync(b);
+  } catch {
+    return false;
+  }
+}
+function isContainedIn(rootDir, candidate, opts = {}) {
+  if (candidate.includes("\0")) return false;
+  const root = resolve3(rootDir);
+  const abs = resolve3(root, candidate);
+  const rel = relative(root, abs);
+  if (rel === "" && !opts.allowRoot) return false;
+  if (rel.startsWith("..") || isAbsolute(rel)) return false;
+  let probe = abs;
+  while (!existsSync5(probe) && probe.length > 1) {
+    const parent = dirname5(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  let realRoot;
+  let realProbe;
+  try {
+    realRoot = realpathSync(root);
+    realProbe = realpathSync(probe);
+  } catch {
+    return true;
+  }
+  const realRel = relative(realRoot, realProbe);
+  if (realRel === "") return true;
+  return !realRel.startsWith("..") && !isAbsolute(realRel);
+}
+function atomicWriteFileSync(destPath, contents) {
+  const dir = dirname5(destPath);
+  const tmp = resolve3(dir, `.${basename(destPath)}.massu-tmp-${process.pid}`);
+  let destMode;
+  if (existsSync5(destPath)) {
+    accessSync2(destPath, constants.W_OK);
+    destMode = statSync(destPath).mode & 511;
+  }
+  let fd;
+  try {
+    writeFileSync3(tmp, contents, "utf-8");
+    if (destMode !== void 0) chmodSync3(tmp, destMode);
+    fd = openSync2(tmp, "r+");
+    fsyncSync2(fd);
+    closeSync2(fd);
+    fd = void 0;
+    renameSync(tmp, destPath);
+  } catch (err) {
+    if (fd !== void 0) {
+      try {
+        closeSync2(fd);
+      } catch {
+      }
+    }
+    try {
+      if (existsSync5(tmp)) unlinkSync(tmp);
+    } catch {
+    }
+    throw err;
+  }
+}
+function deriveSlug(input) {
+  const cleaned = input.toLowerCase().replace(/[^a-z0-9\s]+/g, " ").replace(/\s+/g, "_").replace(/^_+|_+$/g, "");
+  return cleaned.slice(0, 60) || "rule_candidate";
+}
+var PathEscapeError, RESERVED_DEVICE_NAMES, SLUG_ALLOWED;
+var init_safe_write = __esm({
+  "src/lib/safe-write.ts"() {
+    "use strict";
+    PathEscapeError = class extends Error {
+      constructor(message) {
+        super(message);
+        this.name = "PathEscapeError";
+      }
+    };
+    RESERVED_DEVICE_NAMES = /* @__PURE__ */ new Set([
+      "con",
+      "prn",
+      "aux",
+      "nul",
+      "com1",
+      "com2",
+      "com3",
+      "com4",
+      "com5",
+      "com6",
+      "com7",
+      "com8",
+      "com9",
+      "lpt1",
+      "lpt2",
+      "lpt3",
+      "lpt4",
+      "lpt5",
+      "lpt6",
+      "lpt7",
+      "lpt8",
+      "lpt9"
+    ]);
+    SLUG_ALLOWED = /^[a-z0-9_]+$/;
+  }
+});
+
+// src/lib/backup-folder.ts
+import { createHash } from "crypto";
+import { existsSync as existsSync6, readFileSync as readFileSync5, realpathSync as realpathSync2 } from "fs";
+import { basename as basename2, dirname as dirname6, join as join3, resolve as resolve4 } from "path";
+function realFullPath(path) {
+  const full = resolve4(path);
+  try {
+    return realpathSync2.native(full);
+  } catch {
+    const parent = dirname6(full);
+    return parent === full ? full : join3(realFullPath(parent), basename2(full));
+  }
+}
+function backupFolderLabel(path) {
+  return basename2(path).replace(/[^A-Za-z0-9._-]/g, "_") || "project";
+}
+function backupFolderName(path) {
+  const full = realFullPath(path);
+  const id = createHash("sha256").update(full, "utf-8").digest("hex").slice(0, 12);
+  return `${backupFolderLabel(full)}-${id}`;
+}
+function readBackupFolderOwner(dir) {
+  const file = join3(dir, OWNER_FILE);
+  try {
+    const owner = JSON.parse(readFileSync5(file, "utf-8"))?.path;
+    if (typeof owner !== "string") throw new Error("it names no path");
+    return { path: owner };
+  } catch (err) {
+    if (err.code === "ENOENT") return {};
+    return { error: `${file} cannot be read (${err.message})` };
+  }
+}
+function backupFolderProblem(dir, path) {
+  const full = realFullPath(path);
+  const { path: owner, error } = readBackupFolderOwner(dir);
+  if (error) {
+    return `cannot tell whose backups are in ${dir}: ${error}. No backup was written or removed. If they are the backups of ${full}, delete that file and try again.`;
+  }
+  if (owner === void 0 || owner === full) return void 0;
+  return `the backups in ${dir} belong to ${owner}, not to ${full}. No backup was written or removed.`;
+}
+function recordBackupFolderOwner(dir, path) {
+  const file = join3(dir, OWNER_FILE);
+  if (existsSync6(file)) return;
+  atomicWriteFileSync(file, `${JSON.stringify({ path: realFullPath(path) }, null, 2)}
+`);
+}
+var OWNER_FILE;
+var init_backup_folder = __esm({
+  "src/lib/backup-folder.ts"() {
+    "use strict";
+    init_safe_write();
+    OWNER_FILE = "project.json";
+  }
+});
+
+// src/db-backup.ts
+import {
+  existsSync as existsSync7,
+  mkdirSync as mkdirSync5,
+  readdirSync,
+  statSync as statSync2,
+  unlinkSync as unlinkSync2,
+  copyFileSync,
+  rmSync as rmSync4,
+  renameSync as renameSync2,
+  openSync as openSync3,
+  readSync,
+  closeSync as closeSync3
+} from "fs";
+import { resolve as resolve5, join as join4, basename as basename3, isAbsolute as isAbsolute2 } from "path";
 import { homedir as homedir3 } from "os";
 function dbBackupsRoot(home) {
   const override = process.env.MASSU_DB_BACKUPS_DIR;
-  if (home === void 0 && override && isAbsolute(override)) return override;
+  if (home === void 0 && override && isAbsolute2(override)) return override;
   const homeDir = home ?? homedir3();
-  return resolve3(homeDir, ".massu", "db-backups");
+  return resolve5(homeDir, ".massu", "db-backups");
 }
 function projectBackupDir(projectRoot, home) {
-  const slug = basename(projectRoot).replace(/[^A-Za-z0-9._-]/g, "_") || "project";
-  return join3(dbBackupsRoot(home), slug);
+  return join4(dbBackupsRoot(home), backupFolderName(projectRoot));
+}
+function olderBackupDir(projectRoot, home) {
+  return join4(dbBackupsRoot(home), backupFolderLabel(projectRoot));
+}
+function requireOwnFolder(projectRoot, home) {
+  const dir = projectBackupDir(projectRoot, home);
+  const problem = backupFolderProblem(dir, projectRoot);
+  if (problem) throw new DbBackupError(problem);
+  return dir;
+}
+function claimOwnFolder(projectRoot, home) {
+  const dir = requireOwnFolder(projectRoot, home);
+  mkdirSync5(dir, { recursive: true });
+  recordBackupFolderOwner(dir, projectRoot);
+  return dir;
 }
 function backupStamp(nowMs) {
   return new Date(nowMs).toISOString().replace(/[:.]/g, "-");
 }
 function listDbBackups(projectRoot, home) {
-  const dir = projectBackupDir(projectRoot, home);
-  if (!existsSync5(dir)) return [];
+  if (!existsSync7(projectBackupDir(projectRoot, home))) return [];
+  return backupsIn(requireOwnFolder(projectRoot, home));
+}
+function backupsIn(dir) {
   const out = [];
   for (const f of readdirSync(dir)) {
     if (!f.endsWith(".db")) continue;
-    const p = join3(dir, f);
-    const st = statSync(p);
+    const p = join4(dir, f);
+    const st = statSync2(p);
     const db = f.replace(/-\d{4}-\d{2}-\d{2}T.*$/, "");
     out.push({ db, path: p, bytes: st.size, mtimeMs: st.mtimeMs });
   }
   return out.sort((a, b) => b.mtimeMs - a.mtimeMs);
 }
 function hasFreshDbBackup(projectRoot, dbPath, nowMs = Date.now(), home) {
-  const name = basename(dbPath, ".db");
+  const name = basename3(dbPath, ".db");
   const backups = listDbBackups(projectRoot, home).filter((b) => b.db === name);
   if (backups.length === 0) return false;
   const newest = backups[0];
   if (nowMs - newest.mtimeMs > FRESH_WINDOW_MS) return false;
-  if (existsSync5(dbPath) && statSync(dbPath).mtimeMs > newest.mtimeMs) return false;
+  if (existsSync7(dbPath) && statSync2(dbPath).mtimeMs > newest.mtimeMs) return false;
   return true;
 }
-function integrityOk(dbPath) {
+function integrityOk(dbPath, open = (path) => openDatabase2(path, { readonly: true })) {
   let db = null;
   try {
-    db = openDatabase2(dbPath, { readonly: true });
+    db = open(dbPath);
     const rows = db.pragma("integrity_check");
     return rows.length === 1 && rows[0].integrity_check === "ok";
   } catch {
@@ -1508,16 +1719,21 @@ function integrityOk(dbPath) {
 }
 function withDbBackupLock(projectRoot, dbPath, fn, home) {
   const dir = projectBackupDir(projectRoot, home);
-  const lockPath = join3(dir, `.${basename(dbPath, ".db")}.lock`);
-  if (heldLocks.has(lockPath)) return fn();
-  mkdirSync5(dir, { recursive: true });
-  const lock = takeLock(lockPath, dbPath);
-  heldLocks.add(lockPath);
+  const lockName = `.${basename3(dbPath, ".db")}.lock`;
+  const held = join4(dir, lockName);
+  if (heldLocks.has(held)) return fn();
+  requireOwnFolder(projectRoot, home);
+  const locks = [];
   try {
+    for (const folder of [dir, olderBackupDir(projectRoot, home)]) {
+      mkdirSync5(folder, { recursive: true });
+      locks.push(takeLock(join4(folder, lockName), dbPath));
+    }
+    heldLocks.add(held);
     return fn();
   } finally {
-    heldLocks.delete(lockPath);
-    lock.close();
+    heldLocks.delete(held);
+    for (const lock of locks) lock.close();
   }
 }
 function takeLock(lockPath, dbPath) {
@@ -1531,36 +1747,36 @@ function takeLock(lockPath, dbPath) {
     lock?.close();
     const message = err instanceof Error ? err.message : String(err);
     if (/locked|busy/i.test(message)) {
-      throw new DbBackupBusyError(`another process is already backing up or upgrading ${dbPath}`);
+      throw new DbBackupBusyError(`another process is already backing up or upgrading ${dbPath}, or a project with the same name`);
     }
     throw new DbBackupError(`cannot lock ${lockPath}: ${message}`);
   }
 }
 function hasSqliteHeader(path) {
-  const fd = openSync2(path, "r");
+  const fd = openSync3(path, "r");
   try {
     const head = Buffer.alloc(16);
     readSync(fd, head, 0, 16, 0);
     return head.toString("latin1") === "SQLite format 3\0";
   } finally {
-    closeSync2(fd);
+    closeSync3(fd);
   }
 }
 function sweepInterruptedBackups(projectRoot, dbName, nowMs = Date.now(), home) {
-  const dir = projectBackupDir(projectRoot, home);
-  if (!existsSync5(dir)) return 0;
+  if (!existsSync7(projectBackupDir(projectRoot, home))) return 0;
+  const dir = requireOwnFolder(projectRoot, home);
   const files = new Set(readdirSync(dir));
   const stamped = /^(.+)-\d{4}-\d{2}-\d{2}T[\d-]+Z\.db(\.partial|\.partial-journal|-journal)?$/;
   let removed = 0;
   for (const f of files) {
     const m = stamped.exec(f);
     if (!m || m[1] !== dbName) continue;
-    const path = join3(dir, f);
+    const path = join4(dir, f);
     try {
-      const old = nowMs - statSync(path).mtimeMs > FRESH_WINDOW_MS;
+      const old = nowMs - statSync2(path).mtimeMs > FRESH_WINDOW_MS;
       const dead = m[2]?.startsWith(".partial") || m[2] === "-journal" && old && !files.has(f.slice(0, -"-journal".length)) || m[2] === void 0 && old && !hasSqliteHeader(path);
       if (!dead) continue;
-      unlinkSync(path);
+      unlinkSync2(path);
       if (m[2] === void 0) rmSync4(`${path}-journal`, { force: true });
       removed++;
     } catch {
@@ -1569,14 +1785,14 @@ function sweepInterruptedBackups(projectRoot, dbName, nowMs = Date.now(), home) 
   return removed;
 }
 function backupDb(projectRoot, dbPath, nowMs = Date.now(), home) {
-  if (!existsSync5(dbPath)) {
+  if (!existsSync7(dbPath)) {
     throw new DbBackupError(`cannot back up a database that does not exist: ${dbPath}`);
   }
   return withDbBackupLock(projectRoot, dbPath, () => writeBackup(projectRoot, dbPath, nowMs, home), home);
 }
 function writeBackup(projectRoot, dbPath, nowMs, home) {
-  const name = basename(dbPath, ".db");
-  const dest = join3(projectBackupDir(projectRoot, home), `${name}-${backupStamp(nowMs)}.db`);
+  const name = basename3(dbPath, ".db");
+  const dest = join4(claimOwnFolder(projectRoot, home), `${name}-${backupStamp(nowMs)}.db`);
   const partial = `${dest}.partial`;
   sweepInterruptedBackups(projectRoot, name, nowMs, home);
   let src = null;
@@ -1600,9 +1816,9 @@ function writeBackup(projectRoot, dbPath, nowMs, home) {
       `the backup of ${dbPath} FAILED its own integrity check and was deleted. A corrupt backup is worse than none \u2014 you only discover it when you need it.`
     );
   }
-  renameSync(partial, dest);
+  renameSync2(partial, dest);
   pruneDbBackups(projectRoot, name, DEFAULT_RETENTION, home);
-  const st = statSync(dest);
+  const st = statSync2(dest);
   return { db: name, path: dest, bytes: st.size, mtimeMs: st.mtimeMs };
 }
 function discardPartial(partial) {
@@ -1618,7 +1834,7 @@ function pruneDbBackups(projectRoot, dbName, keep = DEFAULT_RETENTION, home) {
   let removed = 0;
   for (const old of mine.slice(keep)) {
     try {
-      unlinkSync(old.path);
+      unlinkSync2(old.path);
       removed++;
     } catch {
     }
@@ -1627,7 +1843,7 @@ function pruneDbBackups(projectRoot, dbName, keep = DEFAULT_RETENTION, home) {
 }
 function backupBeforeSchemaChange(projectRoot, dbPath, onError, nowMs = Date.now(), home) {
   try {
-    if (!existsSync5(dbPath)) return null;
+    if (!existsSync7(dbPath)) return null;
     if (hasFreshDbBackup(projectRoot, dbPath, nowMs, home)) return null;
     return backupDb(projectRoot, dbPath, nowMs, home);
   } catch (err) {
@@ -1640,6 +1856,7 @@ var init_db_backup = __esm({
   "src/db-backup.ts"() {
     "use strict";
     init_db_driver();
+    init_backup_folder();
     DEFAULT_RETENTION = 5;
     FRESH_WINDOW_MS = 24 * 60 * 60 * 1e3;
     DbBackupError = class extends Error {
@@ -1655,25 +1872,25 @@ var init_db_backup = __esm({
 });
 
 // src/hooks/lib/hook-failure-signal.ts
-import { appendFileSync as appendFileSync2, mkdirSync as mkdirSync6, existsSync as existsSync6, renameSync as renameSync2, statSync as statSync2 } from "fs";
-import { join as join4, dirname as dirname6 } from "path";
+import { appendFileSync as appendFileSync2, mkdirSync as mkdirSync6, existsSync as existsSync8, renameSync as renameSync3, statSync as statSync3 } from "fs";
+import { join as join5, dirname as dirname7 } from "path";
 function resolveFailureLogPath() {
   const explicit = process.env.MASSU_HOOK_FAILURE_LOG;
   if (explicit) return explicit;
   let dir = process.cwd();
   for (let i = 0; i < 12; i++) {
-    if (existsSync6(join4(dir, ".massu")) || existsSync6(join4(dir, "massu.config.yaml"))) {
-      return join4(dir, ".massu", "hook-failures.jsonl");
+    if (existsSync8(join5(dir, ".massu")) || existsSync8(join5(dir, "massu.config.yaml"))) {
+      return join5(dir, ".massu", "hook-failures.jsonl");
     }
-    const parent = dirname6(dir);
+    const parent = dirname7(dir);
     if (parent === dir) break;
     dir = parent;
   }
-  return join4(process.cwd(), ".massu", "hook-failures.jsonl");
+  return join5(process.cwd(), ".massu", "hook-failures.jsonl");
 }
 function moveFullLogAside(path) {
   try {
-    if (statSync2(path).size >= MAX_FAILURE_LOG_BYTES) renameSync2(path, `${path}.1`);
+    if (statSync3(path).size >= MAX_FAILURE_LOG_BYTES) renameSync3(path, `${path}.1`);
   } catch {
   }
 }
@@ -1688,7 +1905,7 @@ function recordHookFailure(hook, error, context) {
   let wroteSomething = false;
   try {
     const path = resolveFailureLogPath();
-    mkdirSync6(dirname6(path), { recursive: true });
+    mkdirSync6(dirname7(path), { recursive: true });
     moveFullLogAside(path);
     appendFileSync2(path, JSON.stringify(record) + "\n", "utf-8");
     wroteSomething = true;
@@ -1736,14 +1953,14 @@ var init_hook_failure_signal = __esm({
 
 // src/memory-upgrade.ts
 import { spawn } from "child_process";
-import { existsSync as existsSync7 } from "fs";
-import { dirname as dirname7, join as join5 } from "path";
+import { existsSync as existsSync9 } from "fs";
+import { dirname as dirname8, join as join6 } from "path";
 import { fileURLToPath } from "url";
 function mustNotUpgradeHere() {
   return isServer || process.env.MASSU_HOOK_RUNTIME === "1";
 }
 function cliBundle(from) {
-  return [join5(from, "cli.js"), join5(from, "..", "cli.js")].find((p) => existsSync7(p));
+  return [join6(from, "cli.js"), join6(from, "..", "cli.js")].find((p) => existsSync9(p));
 }
 function upgradeIsRunning(projectRoot, dbPath) {
   try {
@@ -1754,7 +1971,7 @@ function upgradeIsRunning(projectRoot, dbPath) {
     return err instanceof DbBackupBusyError;
   }
 }
-function startMemoryUpgrade(projectRoot, dbPath, from = dirname7(fileURLToPath(import.meta.url))) {
+function startMemoryUpgrade(projectRoot, dbPath, from = dirname8(fileURLToPath(import.meta.url))) {
   if (started || upgradeIsRunning(projectRoot, dbPath)) return false;
   try {
     const cli = cliBundle(from);
@@ -2028,9 +2245,9 @@ var init_rule_candidate_store = __esm({
 });
 
 // src/memory-embedder-tokenizer.ts
-import { readFileSync as readFileSync5 } from "fs";
+import { readFileSync as readFileSync6 } from "fs";
 function loadVocab(vocabPath) {
-  const lines = readFileSync5(vocabPath, "utf-8").split("\n");
+  const lines = readFileSync6(vocabPath, "utf-8").split("\n");
   const vocab = /* @__PURE__ */ new Map();
   for (let i = 0; i < lines.length; i++) {
     const tok = lines[i].replace(/\r$/, "");
@@ -2150,8 +2367,8 @@ var init_memory_embedder_tokenizer = __esm({
 
 // src/memory-embedder.ts
 import { fileURLToPath as fileURLToPath2 } from "url";
-import { dirname as dirname8, join as join6 } from "path";
-import { existsSync as existsSync8 } from "fs";
+import { dirname as dirname9, join as join7 } from "path";
+import { existsSync as existsSync10 } from "fs";
 import { createRequire as createRequire3 } from "module";
 function getActiveEmbedModel() {
   return _activeModel;
@@ -2173,21 +2390,21 @@ function embeddingsDisabled() {
 }
 function resolveModelDir() {
   try {
-    let dir = dirname8(fileURLToPath2(import.meta.url));
+    let dir = dirname9(fileURLToPath2(import.meta.url));
     let root = null;
     for (let i = 0; i < 8; i++) {
-      if (existsSync8(join6(dir, "package.json"))) {
+      if (existsSync10(join7(dir, "package.json"))) {
         root = dir;
         break;
       }
-      const parent = dirname8(dir);
+      const parent = dirname9(dir);
       if (parent === dir) break;
       dir = parent;
     }
     if (!root) return null;
     for (const rel of ["dist/embedder", "assets/embedder"]) {
-      const candidate = join6(root, rel);
-      if (existsSync8(join6(candidate, "model_quantized.onnx"))) return candidate;
+      const candidate = join7(root, rel);
+      if (existsSync10(join7(candidate, "model_quantized.onnx"))) return candidate;
     }
     return null;
   } catch {
@@ -2198,7 +2415,7 @@ function resolveWasmDir() {
   try {
     const req3 = createRequire3(import.meta.url);
     const main2 = req3.resolve(ORT_PKG);
-    return dirname8(main2);
+    return dirname9(main2);
   } catch {
     return null;
   }
@@ -2218,8 +2435,8 @@ async function getSession() {
       ort.env.wasm.proxy = false;
       ort.env.wasm.wasmPaths = wasmDir.endsWith("/") ? wasmDir : wasmDir + "/";
       _ortTensor = ort.Tensor;
-      const modelPath = join6(modelDir, "model_quantized.onnx");
-      const vocabPath = join6(modelDir, "vocab.txt");
+      const modelPath = join7(modelDir, "model_quantized.onnx");
+      const vocabPath = join7(modelDir, "vocab.txt");
       _vocab = loadVocab(vocabPath);
       const session = await ort.InferenceSession.create(modelPath, {
         executionProviders: ["wasm"],
@@ -2590,8 +2807,8 @@ __export(memory_db_exports, {
   usageWarmupElapsed: () => usageWarmupElapsed
 });
 import { randomUUID as randomUUID2 } from "crypto";
-import { basename as basename2 } from "path";
-import { existsSync as existsSync9 } from "fs";
+import { basename as basename4 } from "path";
+import { existsSync as existsSync11 } from "fs";
 function sanitizeFts5Query(raw) {
   const trimmed = raw.trim();
   if (!trimmed) return '""';
@@ -2607,7 +2824,7 @@ function sanitizeFts5QueryOr(raw) {
 }
 function getMemoryDb() {
   const dbPath = getResolvedPaths().memoryDbPath;
-  const preExisting = existsSync9(dbPath);
+  const preExisting = existsSync11(dbPath);
   const db = openMemoryFile(dbPath);
   if (preExisting && needsUpgrade(db)) {
     if (mustNotUpgradeHere()) startMemoryUpgrade(getProjectRoot(), dbPath);
@@ -2729,7 +2946,8 @@ function migrateSharedMemoryFor5B(db) {
       record_hash TEXT NOT NULL UNIQUE,        -- identity + idempotency key (hex sha256)
       origin_repo_id TEXT NOT NULL,            -- the signed origin repo_id (v4 UUID)
       origin_repo_label TEXT NOT NULL,         -- re-slugged on read; NEVER trusted from the wire
-      envelope_raw TEXT NOT NULL,              -- the VERBATIM signed bytes; B-05 re-verifies these
+      envelope_raw TEXT NOT NULL,              -- shared_memory_envelopes.hash; in rows from before v4 the
+                                               -- envelope itself; '' once refused or withdrawn
       record_json TEXT NOT NULL,               -- the single record's canonical JSON
       received_at_epoch INTEGER NOT NULL,      -- epoch SECONDS (Slice-2 convention)
       accepted_at_epoch INTEGER,               -- set on accept (B-05); NULL while pending
@@ -2738,6 +2956,21 @@ function migrateSharedMemoryFor5B(db) {
     );
     CREATE INDEX IF NOT EXISTS idx_smp_origin ON shared_memory_pending(origin_repo_id);
     CREATE INDEX IF NOT EXISTS idx_smp_received ON shared_memory_pending(received_at_epoch DESC);
+
+    -- An envelope is deleted when no waiting or accepted row refers to it any more. The notes
+    -- themselves (record_json above) are not.
+    CREATE TABLE IF NOT EXISTS shared_memory_envelopes (
+      hash TEXT PRIMARY KEY,                   -- hex sha256 of the envelope
+      envelope TEXT NOT NULL                   -- the VERBATIM signed bytes; B-05 re-verifies these
+    );
+
+    -- What an import has dealt with, per origin: the envelopes it has read, and the notes that
+    -- were withdrawn before they arrived. Both are named by their hex sha256.
+    CREATE TABLE IF NOT EXISTS shared_memory_processed (
+      origin_repo_id TEXT NOT NULL,
+      hash TEXT NOT NULL,
+      PRIMARY KEY (origin_repo_id, hash)
+    ) WITHOUT ROWID;
   `);
   db.exec(`
     CREATE TABLE IF NOT EXISTS shared_memory_outbound (
@@ -3876,7 +4109,7 @@ function assignImportance(type, vrResult) {
 }
 function autoDetectTaskId(planFile) {
   if (!planFile) return null;
-  const base = basename2(planFile);
+  const base = basename4(planFile);
   return base.replace(/\.md$/, "");
 }
 function createSession(db, sessionId, opts) {
@@ -4569,7 +4802,7 @@ var init_memory_db = __esm({
     init_rule_candidate_store();
     init_hook_failure_signal();
     init_memory_embed_sweep();
-    MEMORY_SCHEMA_VERSION = 3;
+    MEMORY_SCHEMA_VERSION = 4;
     TOOL_COST_EVENTS_RETENTION_DAYS = 90;
     PENDING_SYNC_MAX_ITEMS = 500;
     PENDING_SYNC_MAX_AGE_DAYS = 30;
@@ -4601,7 +4834,7 @@ var init_memory_db = __esm({
 init_config();
 init_memory_db();
 init_rule_delivery();
-import { createHash } from "crypto";
+import { createHash as createHash2 } from "crypto";
 
 // src/transcript-parser.ts
 import { createReadStream } from "fs";
@@ -4726,7 +4959,7 @@ function readCloudSyncRefusal(db) {
     return null;
   }
 }
-var keyId = (apiKey) => createHash("sha256").update(apiKey).digest("hex").slice(0, 12);
+var keyId = (apiKey) => createHash2("sha256").update(apiKey).digest("hex").slice(0, 12);
 function activeRefusal(db, apiKey) {
   const r2 = readCloudSyncRefusal(db);
   return r2 && r2.key === keyId(apiKey) && Date.now() - Date.parse(r2.at) < CLOUD_SYNC_RECHECK_MS ? r2 : null;
@@ -4977,7 +5210,7 @@ async function drainSyncQueue(db, deadlineAt) {
 }
 var wellFormed = (s) => s.toWellFormed();
 function sleep(ms) {
-  return new Promise((resolve9) => setTimeout(resolve9, ms));
+  return new Promise((resolve10) => setTimeout(resolve10, ms));
 }
 async function readErrorReason(response) {
   try {
@@ -4996,10 +5229,10 @@ async function readErrorReason(response) {
 
 // src/cloud-session.ts
 init_config();
-import { basename as basename3 } from "path";
+import { basename as basename5 } from "path";
 function cloudProjectName() {
   const configured = getConfig().project?.name;
-  return configured && configured !== "my-project" ? configured : basename3(getProjectRoot());
+  return configured && configured !== "my-project" ? configured : basename5(getProjectRoot());
 }
 var MAX_OBSERVATION_CHARS = 1e4;
 function buildCloudObservations(sessionId, observations) {
@@ -5046,8 +5279,8 @@ function buildCloudSession(db, sessionId) {
 
 // src/cost-reprice.ts
 init_config();
-import { existsSync as existsSync10 } from "fs";
-import { dirname as dirname9, join as join7 } from "path";
+import { existsSync as existsSync12 } from "fs";
+import { dirname as dirname10, join as join8 } from "path";
 
 // src/db.ts
 init_db_driver();
@@ -5322,7 +5555,7 @@ function initDataSchema(db) {
 }
 
 // src/feature-cost-attribution.ts
-import { isAbsolute as isAbsolute2, relative, resolve as resolve5 } from "path";
+import { isAbsolute as isAbsolute3, relative as relative2, resolve as resolve7 } from "path";
 
 // src/sentinel-db.ts
 init_config();
@@ -5381,9 +5614,9 @@ function sessionFileTouches(memDb, sessionId, projectRoot) {
   }
   const touches = /* @__PURE__ */ new Map();
   for (const { file, n } of rows) {
-    const abs = isAbsolute2(file) ? file : resolve5(projectRoot, file);
-    const rel = relative(projectRoot, abs);
-    const key = rel.startsWith("..") || isAbsolute2(rel) ? abs : rel;
+    const abs = isAbsolute3(file) ? file : resolve7(projectRoot, file);
+    const rel = relative2(projectRoot, abs);
+    const key = rel.startsWith("..") || isAbsolute3(rel) ? abs : rel;
     touches.set(key, (touches.get(key) ?? 0) + Number(n));
   }
   return touches;
@@ -5426,7 +5659,7 @@ function attributeSessionCost(memDb, dataDb, sessionId, projectRoot) {
   const touches = sessionFileTouches(memDb, sessionId, projectRoot);
   const featuresOf = (file) => {
     const keys = getFeaturesByFile(dataDb, file).map((f) => f.feature_key);
-    if (!isAbsolute2(file)) keys.push(...getFeaturesByFile(dataDb, resolve5(projectRoot, file)).map((f) => f.feature_key));
+    if (!isAbsolute3(file)) keys.push(...getFeaturesByFile(dataDb, resolve7(projectRoot, file)).map((f) => f.feature_key));
     return keys;
   };
   const rows = allocateSessionCost(touches, featuresOf, { tokens: cost.total_tokens, costUsd: cost.estimated_cost_usd });
@@ -5705,8 +5938,8 @@ var attributeFeatureCosts = (db, sessionId) => {
 };
 function defaultTranscriptFor(sessionId) {
   if (!/^[A-Za-z0-9_-]+$/.test(sessionId)) return null;
-  const path = join7(dirname9(getResolvedPaths().memoryDir), `${sessionId}.jsonl`);
-  return existsSync10(path) ? path : null;
+  const path = join8(dirname10(getResolvedPaths().memoryDir), `${sessionId}.jsonl`);
+  return existsSync12(path) ? path : null;
 }
 async function repriceStoredSessions(db, opts = {}) {
   const deadlineAt = opts.deadlineAt ?? Infinity;
@@ -5892,24 +6125,24 @@ async function uploadHistory(db, opts) {
 }
 
 // src/cloud-replay.ts
-import { realpathSync } from "fs";
-import { createHash as createHash2, createHmac as createHmac2, randomUUID as randomUUID3, timingSafeEqual as timingSafeEqual2 } from "crypto";
+import { realpathSync as realpathSync3 } from "fs";
+import { createHash as createHash3, createHmac as createHmac2, randomUUID as randomUUID3, timingSafeEqual as timingSafeEqual2 } from "crypto";
 init_config();
 init_hook_failure_signal();
 
 // src/memory-authorship.ts
 import { createHmac, randomBytes, timingSafeEqual } from "crypto";
-import { readFileSync as readFileSync6, writeFileSync as writeFileSync3, existsSync as existsSync11, mkdirSync as mkdirSync7, chmodSync as chmodSync3, statSync as statSync3 } from "fs";
+import { readFileSync as readFileSync7, writeFileSync as writeFileSync4, existsSync as existsSync13, mkdirSync as mkdirSync7, chmodSync as chmodSync4, statSync as statSync4 } from "fs";
 import { homedir as homedir4 } from "os";
-import { resolve as resolve6 } from "path";
+import { resolve as resolve8 } from "path";
 function renderKeyPath(home = homedir4()) {
-  return resolve6(home, ".massu", "render-key");
+  return resolve8(home, ".massu", "render-key");
 }
 function readRenderKey(home = homedir4()) {
   const p = renderKeyPath(home);
   try {
-    if (!existsSync11(p)) return void 0;
-    const raw = readFileSync6(p);
+    if (!existsSync13(p)) return void 0;
+    const raw = readFileSync7(p);
     if (raw.length !== 32) return void 0;
     return raw;
   } catch {
@@ -5921,16 +6154,16 @@ function ensureRenderKey(home = homedir4()) {
   if (existing) return existing;
   const p = renderKeyPath(home);
   try {
-    const dir = resolve6(home, ".massu");
+    const dir = resolve8(home, ".massu");
     mkdirSync7(dir, { recursive: true, mode: 448 });
     try {
-      chmodSync3(dir, 448);
+      chmodSync4(dir, 448);
     } catch {
     }
     const key = randomBytes(32);
-    writeFileSync3(p, key, { mode: 384 });
+    writeFileSync4(p, key, { mode: 384 });
     try {
-      chmodSync3(p, 384);
+      chmodSync4(p, 384);
     } catch {
     }
     return key;
@@ -6128,10 +6361,10 @@ var HOLD_MS = {
 };
 var DATA_REFUSED2 = [400, 413, 422];
 var COMPACTION_SUMMARY = "This session is being continued from a previous conversation";
-var keyId2 = (apiKey) => createHash2("sha256").update(apiKey).digest("hex").slice(0, 12);
+var keyId2 = (apiKey) => createHash3("sha256").update(apiKey).digest("hex").slice(0, 12);
 function grantMac(g, machineKey) {
   const own = createHmac2("sha256", machineKey).update(MAC_DOMAIN).digest();
-  return createHmac2("sha256", own).update(JSON.stringify([realpathSync(getProjectRoot()), g.id, g.since, g.endpoint, g.key])).digest("hex");
+  return createHmac2("sha256", own).update(JSON.stringify([realpathSync3(getProjectRoot()), g.id, g.since, g.endpoint, g.key])).digest("hex");
 }
 function readGrant(db) {
   const raw = getMemoryMeta(db, GRANT_KEY);
@@ -6324,8 +6557,8 @@ init_memory_db();
 init_rule_delivery();
 
 // src/session-archiver.ts
-import { existsSync as existsSync12, readFileSync as readFileSync7, writeFileSync as writeFileSync4, mkdirSync as mkdirSync8, renameSync as renameSync3 } from "fs";
-import { resolve as resolve7, dirname as dirname10 } from "path";
+import { existsSync as existsSync14, readFileSync as readFileSync8, writeFileSync as writeFileSync5, mkdirSync as mkdirSync8, renameSync as renameSync4 } from "fs";
+import { resolve as resolve9, dirname as dirname11 } from "path";
 
 // src/session-state-generator.ts
 init_memory_db();
@@ -6476,29 +6709,29 @@ function archiveAndRegenerate(db, sessionId) {
   const archiveDir = resolved.sessionArchivePath;
   let archived = false;
   let archivePath;
-  if (existsSync12(currentMdPath)) {
-    const existingContent = readFileSync7(currentMdPath, "utf-8");
+  if (existsSync14(currentMdPath)) {
+    const existingContent = readFileSync8(currentMdPath, "utf-8");
     if (existingContent.trim().length > 10) {
       const { date, slug } = extractArchiveInfo(existingContent);
-      archivePath = resolve7(archiveDir, `${date}-${slug}.md`);
-      if (!existsSync12(archiveDir)) {
+      archivePath = resolve9(archiveDir, `${date}-${slug}.md`);
+      if (!existsSync14(archiveDir)) {
         mkdirSync8(archiveDir, { recursive: true });
       }
       try {
-        renameSync3(currentMdPath, archivePath);
+        renameSync4(currentMdPath, archivePath);
         archived = true;
       } catch (_e) {
-        writeFileSync4(archivePath, existingContent);
+        writeFileSync5(archivePath, existingContent);
         archived = true;
       }
     }
   }
   const newContent = generateCurrentMd(db, sessionId);
-  const dir = dirname10(currentMdPath);
-  if (!existsSync12(dir)) {
+  const dir = dirname11(currentMdPath);
+  if (!existsSync14(dir)) {
     mkdirSync8(dir, { recursive: true });
   }
-  writeFileSync4(currentMdPath, newContent, "utf-8");
+  writeFileSync5(currentMdPath, newContent, "utf-8");
   return { archived, archivePath, newContent };
 }
 function extractArchiveInfo(content) {
@@ -6529,9 +6762,9 @@ function extractArchiveInfo(content) {
 }
 
 // src/team-rule-sync.ts
-import { existsSync as existsSync14, writeFileSync as writeFileSync6, unlinkSync as unlinkSync3, mkdirSync as mkdirSync9 } from "fs";
+import { existsSync as existsSync15, writeFileSync as writeFileSync6, unlinkSync as unlinkSync3, mkdirSync as mkdirSync9 } from "fs";
 import { homedir as homedir6 } from "os";
-import { join as join8, dirname as dirname12 } from "path";
+import { join as join9, dirname as dirname12 } from "path";
 
 // src/security/promotion-apply-mac.ts
 import { createHmac as createHmac3, timingSafeEqual as timingSafeEqual3 } from "crypto";
@@ -6559,7 +6792,7 @@ init_config();
 // src/license.ts
 init_config();
 init_memory_db();
-import { createHash as createHash3 } from "crypto";
+import { createHash as createHash4 } from "crypto";
 
 // src/security/ed25519-envelope-verifier.ts
 import { createPublicKey, verify as cryptoVerify } from "crypto";
@@ -6584,29 +6817,29 @@ function verifyEd25519SignedEnvelope(key, payload) {
       reason: `Bundled ${key.keyLabel} pubkey fingerprint ${key.fingerprintHex} is not in the trusted allowlist. Possible build-time tamper.`
     };
   }
-  const sig = payload._signature;
-  const alg = payload._signature_alg;
-  const payloadKeys = payload._signature_payload_keys;
-  const sigPubkey = payload._signature_pubkey_fingerprint;
-  if (typeof sig !== "string" || sig.length === 0) {
-    return { kind: "missing_signature" };
-  }
-  if (alg !== "ed25519") {
-    return { kind: "error", reason: `Unsupported signature algorithm: ${alg}` };
-  }
-  if (!Array.isArray(payloadKeys) || payloadKeys.length === 0) {
-    return { kind: "error", reason: "Missing _signature_payload_keys" };
-  }
-  if (typeof sigPubkey === "string" && sigPubkey !== key.fingerprintHex) {
-    return { kind: "unknown_pubkey", got: sigPubkey };
-  }
-  const canonicalObj = {};
-  for (const k of payloadKeys) {
-    if (typeof k !== "string") continue;
-    canonicalObj[k] = payload[k];
-  }
-  const canonical2 = JSON.stringify(canonicalObj, [...payloadKeys].sort());
   try {
+    const sig = payload._signature;
+    const alg = payload._signature_alg;
+    const payloadKeys = payload._signature_payload_keys;
+    const sigPubkey = payload._signature_pubkey_fingerprint;
+    if (typeof sig !== "string" || sig.length === 0) {
+      return { kind: "missing_signature" };
+    }
+    if (alg !== "ed25519") {
+      return { kind: "error", reason: `Unsupported signature algorithm: ${alg}` };
+    }
+    if (!Array.isArray(payloadKeys) || payloadKeys.length === 0) {
+      return { kind: "error", reason: "Missing _signature_payload_keys" };
+    }
+    if (typeof sigPubkey === "string" && sigPubkey !== key.fingerprintHex) {
+      return { kind: "unknown_pubkey", got: sigPubkey };
+    }
+    const canonicalObj = {};
+    for (const k of payloadKeys) {
+      if (typeof k !== "string") continue;
+      canonicalObj[k] = payload[k];
+    }
+    const canonical2 = JSON.stringify(canonicalObj, [...payloadKeys].sort());
     const der = Buffer.concat([SPKI_ED25519_PREFIX, Buffer.from(key.pubkeyBytes)]);
     const pubkey = createPublicKey({ key: der, format: "der", type: "spki" });
     const ok = cryptoVerify(
@@ -6708,7 +6941,7 @@ function getCachedTierReadOnly(memDb) {
   const ownsDb = !memDb;
   const db = memDb ?? getMemoryDb();
   try {
-    const keyHash = createHash3("sha256").update(apiKey).digest("hex");
+    const keyHash = createHash4("sha256").update(apiKey).digest("hex");
     const cached = db.prepare(
       "SELECT tier, valid_until, last_validated, features, signed_payload_json FROM license_cache WHERE api_key_hash = ?"
     ).get(keyHash);
@@ -6737,7 +6970,7 @@ function getCachedOrgId(memDb) {
   const ownsDb = !memDb;
   const db = memDb ?? getMemoryDb();
   try {
-    const keyHash = createHash3("sha256").update(apiKey).digest("hex");
+    const keyHash = createHash4("sha256").update(apiKey).digest("hex");
     const cached = db.prepare(
       "SELECT tier, valid_until, last_validated, features, signed_payload_json FROM license_cache WHERE api_key_hash = ?"
     ).get(keyHash);
@@ -6794,148 +7027,13 @@ function verifyPromotionEnvelope(payload) {
   );
 }
 
-// src/lib/safe-write.ts
-import {
-  writeFileSync as writeFileSync5,
-  renameSync as renameSync4,
-  openSync as openSync3,
-  fsyncSync as fsyncSync2,
-  closeSync as closeSync3,
-  existsSync as existsSync13,
-  realpathSync as realpathSync2,
-  unlinkSync as unlinkSync2,
-  accessSync as accessSync2,
-  statSync as statSync4,
-  chmodSync as chmodSync4,
-  constants
-} from "fs";
-import { dirname as dirname11, resolve as resolve8, relative as relative2, isAbsolute as isAbsolute3, basename as basename4, sep } from "path";
-var PathEscapeError = class extends Error {
-  constructor(message) {
-    super(message);
-    this.name = "PathEscapeError";
-  }
-};
-var RESERVED_DEVICE_NAMES = /* @__PURE__ */ new Set([
-  "con",
-  "prn",
-  "aux",
-  "nul",
-  "com1",
-  "com2",
-  "com3",
-  "com4",
-  "com5",
-  "com6",
-  "com7",
-  "com8",
-  "com9",
-  "lpt1",
-  "lpt2",
-  "lpt3",
-  "lpt4",
-  "lpt5",
-  "lpt6",
-  "lpt7",
-  "lpt8",
-  "lpt9"
-]);
-function assertContainedIn(rootDir, candidate, opts = {}) {
-  if (candidate.includes("\0")) {
-    throw new PathEscapeError("path contains a NUL byte");
-  }
-  const root = resolve8(rootDir);
-  const abs = resolve8(root, candidate);
-  if (!opts.allowNested) {
-    const rel = relative2(root, abs);
-    if (rel.includes(sep)) {
-      throw new PathEscapeError(`path must be a plain basename inside ${root}: ${candidate}`);
-    }
-  }
-  const base = basename4(abs);
-  const stem = base.replace(/\.[^.]*$/, "").toLowerCase();
-  if (RESERVED_DEVICE_NAMES.has(stem)) {
-    throw new PathEscapeError(`reserved device name: ${base}`);
-  }
-  if (!isContainedIn(root, abs)) {
-    throw new PathEscapeError(`path escapes ${root}: ${candidate}`);
-  }
-  return abs;
-}
-function isSameRealPath(a, b) {
-  try {
-    return realpathSync2(a) === realpathSync2(b);
-  } catch {
-    return false;
-  }
-}
-function isContainedIn(rootDir, candidate, opts = {}) {
-  if (candidate.includes("\0")) return false;
-  const root = resolve8(rootDir);
-  const abs = resolve8(root, candidate);
-  const rel = relative2(root, abs);
-  if (rel === "" && !opts.allowRoot) return false;
-  if (rel.startsWith("..") || isAbsolute3(rel)) return false;
-  let probe = abs;
-  while (!existsSync13(probe) && probe.length > 1) {
-    const parent = dirname11(probe);
-    if (parent === probe) break;
-    probe = parent;
-  }
-  let realRoot;
-  let realProbe;
-  try {
-    realRoot = realpathSync2(root);
-    realProbe = realpathSync2(probe);
-  } catch {
-    return true;
-  }
-  const realRel = relative2(realRoot, realProbe);
-  if (realRel === "") return true;
-  return !realRel.startsWith("..") && !isAbsolute3(realRel);
-}
-function atomicWriteFileSync(destPath, contents) {
-  const dir = dirname11(destPath);
-  const tmp = resolve8(dir, `.${basename4(destPath)}.massu-tmp-${process.pid}`);
-  let destMode;
-  if (existsSync13(destPath)) {
-    accessSync2(destPath, constants.W_OK);
-    destMode = statSync4(destPath).mode & 511;
-  }
-  let fd;
-  try {
-    writeFileSync5(tmp, contents, "utf-8");
-    if (destMode !== void 0) chmodSync4(tmp, destMode);
-    fd = openSync3(tmp, "r+");
-    fsyncSync2(fd);
-    closeSync3(fd);
-    fd = void 0;
-    renameSync4(tmp, destPath);
-  } catch (err) {
-    if (fd !== void 0) {
-      try {
-        closeSync3(fd);
-      } catch {
-      }
-    }
-    try {
-      if (existsSync13(tmp)) unlinkSync2(tmp);
-    } catch {
-    }
-    throw err;
-  }
-}
-var SLUG_ALLOWED = /^[a-z0-9_]+$/;
-function deriveSlug(input) {
-  const cleaned = input.toLowerCase().replace(/[^a-z0-9\s]+/g, " ").replace(/\s+/g, "_").replace(/^_+|_+$/g, "");
-  return cleaned.slice(0, 60) || "rule_candidate";
-}
-
 // src/rule-candidate-applier.ts
+init_safe_write();
 init_corrections_md();
 
 // src/memory-index-region.ts
 init_fileLock();
+init_safe_write();
 
 // src/rule-candidate-applier.ts
 init_config();
@@ -7078,7 +7176,7 @@ async function pullTeamPromotions(db, opts = {}) {
       result.revoked_handled += 1;
       continue;
     }
-    if (existsSync14(candidatePath) || alreadyApplied(db, p.prompt_hash)) {
+    if (existsSync15(candidatePath) || alreadyApplied(db, p.prompt_hash)) {
       result.skipped += 1;
       continue;
     }
@@ -7114,7 +7212,7 @@ function isValidWirePromotion(p) {
   return typeof r2.prompt_hash === "string" && PROMPT_HASH_RE.test(r2.prompt_hash) && typeof r2.destination === "string" && typeof r2.draft_text === "string" && typeof r2.promoted_by === "string" && typeof r2.promoted_at === "string";
 }
 function sidecarPath(projectRoot, promptHash) {
-  return join8(projectRoot, ".massu", "rule-candidates", `${promptHash}.json`);
+  return join9(projectRoot, ".massu", "rule-candidates", `${promptHash}.json`);
 }
 function alreadyApplied(db, promptHash) {
   try {
@@ -7128,7 +7226,7 @@ function alreadyApplied(db, promptHash) {
   }
 }
 function handleRevocation(db, projectRoot, candidatePath, promptHash) {
-  if (existsSync14(candidatePath)) {
+  if (existsSync15(candidatePath)) {
     try {
       unlinkSync3(candidatePath);
     } catch {
@@ -7182,7 +7280,7 @@ function materializeCandidate(db, projectRoot, candidatePath, p, orgId, home) {
     ...p.review_attestation !== void 0 ? { publisher_review_attestation: p.review_attestation } : {}
   };
   const dir = dirname12(candidatePath);
-  if (!existsSync14(dir)) mkdirSync9(dir, { recursive: true });
+  if (!existsSync15(dir)) mkdirSync9(dir, { recursive: true });
   writeFileSync6(candidatePath, JSON.stringify(sidecar, null, 2), "utf-8");
   try {
     shareObservation(db, p.promoted_by, getProjectName(), "rule_promotion", promptText, {
@@ -7241,6 +7339,7 @@ import { homedir as homedir10 } from "os";
 // src/memory-repo-identity.ts
 init_config();
 init_memory_db();
+init_safe_write();
 import { randomUUID as randomUUID4 } from "crypto";
 var REPO_ID_META_KEY = "repo_id";
 var SHARED_PIN_META_PREFIX = "shared_pin:";
@@ -7277,25 +7376,26 @@ function tofuPinSharedFingerprint(db, originRepoId, fingerprint) {
 // src/memory-repos-registry.ts
 import {
   chmodSync as chmodSync5,
-  existsSync as existsSync15,
+  existsSync as existsSync16,
   mkdirSync as mkdirSync10,
-  readFileSync as readFileSync9,
+  readFileSync as readFileSync10,
   writeFileSync as writeFileSync7
 } from "fs";
 import { homedir as homedir7 } from "os";
-import { dirname as dirname13, join as join9 } from "path";
+import { dirname as dirname13, join as join10 } from "path";
 var REPOS_REGISTRY_VERSION = 1;
+var REPO_ID_RE = /^[0-9a-f-]{36}$/;
 function reposRegistryPath(home = homedir7()) {
-  return join9(home, ".massu", "repos.json");
+  return join10(home, ".massu", "repos.json");
 }
 function emptyRegistry() {
   return { version: REPOS_REGISTRY_VERSION, repos: [] };
 }
 function readReposRegistry(home = homedir7()) {
   const p = reposRegistryPath(home);
-  if (!existsSync15(p)) return emptyRegistry();
+  if (!existsSync16(p)) return emptyRegistry();
   try {
-    const parsed = JSON.parse(readFileSync9(p, "utf-8"));
+    const parsed = JSON.parse(readFileSync10(p, "utf-8"));
     if (!parsed || typeof parsed !== "object") return emptyRegistry();
     const r2 = parsed;
     if (!Array.isArray(r2.repos)) return emptyRegistry();
@@ -7307,8 +7407,20 @@ function readReposRegistry(home = homedir7()) {
     return emptyRegistry();
   }
 }
-function findRepoByLabel(home, label) {
-  return readReposRegistry(home).repos.find((e) => e.label === label) ?? null;
+function findReposByName(home, name, ownRepoId = null) {
+  const others = readReposRegistry(home).repos.filter((e) => e.repo_id !== ownRepoId && REPO_ID_RE.test(e.repo_id));
+  const byId = others.filter((e) => e.repo_id === name);
+  return byId.length > 0 ? byId : others.filter((e) => e.label === name);
+}
+function resolveSubscriptions(subscribe, ownRepoId, home = homedir7()) {
+  const repos = [];
+  const unclear = [];
+  for (const name of subscribe) {
+    const matches = findReposByName(home, name, ownRepoId);
+    if (matches.length === 1) repos.push(matches[0]);
+    else if (matches.length > 1) unclear.push({ name, matches });
+  }
+  return { repos, unclear };
 }
 function upsertRepoRegistration(entry, home = homedir7()) {
   const registry = readReposRegistry(home);
@@ -7327,15 +7439,15 @@ import { homedir as homedir9 } from "os";
 // src/security/local-share-signer.ts
 import {
   chmodSync as chmodSync6,
-  existsSync as existsSync16,
+  existsSync as existsSync17,
   mkdirSync as mkdirSync11,
-  readFileSync as readFileSync10,
+  readFileSync as readFileSync11,
   writeFileSync as writeFileSync8
 } from "fs";
 import { homedir as homedir8 } from "os";
-import { join as join10 } from "path";
+import { join as join11 } from "path";
 import {
-  createHash as createHash5,
+  createHash as createHash6,
   createPrivateKey,
   createPublicKey as createPublicKey2,
   generateKeyPairSync,
@@ -7343,7 +7455,7 @@ import {
 } from "crypto";
 
 // src/shared-memory-envelope.ts
-import { createHash as createHash4 } from "crypto";
+import { createHash as createHash5 } from "crypto";
 var SHARED_MEMORY_KIND = "massu.shared-memory.v1";
 var SHARED_MEMORY_SIGNATURE_PAYLOAD_KEYS = [
   "issued_at",
@@ -7354,6 +7466,14 @@ var SHARED_MEMORY_SIGNATURE_PAYLOAD_KEYS = [
   "revokes_json",
   "seq"
 ];
+function isWellFormedRecord(r2) {
+  if (!r2 || typeof r2 !== "object") return false;
+  const o = r2;
+  return typeof o.record_hash === "string" && typeof o.type === "string" && typeof o.title === "string" && typeof o.detail === "string" && typeof o.importance === "number" && typeof o.created_at_epoch === "number" && (o.superseded_by_hash === null || typeof o.superseded_by_hash === "string");
+}
+function envelopeContentHash(env) {
+  return createHash5("sha256").update(JSON.stringify(env), "utf-8").digest("hex");
+}
 function canonicalizeSharedMemoryEnvelope(body) {
   const keys = SHARED_MEMORY_SIGNATURE_PAYLOAD_KEYS;
   const canonicalObj = {};
@@ -7371,23 +7491,23 @@ function hashSharedMemoryRecord(record) {
     title: record.title,
     type: record.type
   });
-  return createHash4("sha256").update(canonical2, "utf-8").digest("hex");
+  return createHash5("sha256").update(canonical2, "utf-8").digest("hex");
 }
 
 // src/security/local-share-signer.ts
 function localShareKeyDir(home = homedir8()) {
-  return join10(home, ".massu", "keys");
+  return join11(home, ".massu", "keys");
 }
 function localSharePrivKeyPath(home = homedir8()) {
-  return join10(localShareKeyDir(home), "local-share.key");
+  return join11(localShareKeyDir(home), "local-share.key");
 }
 function localSharePubKeyPath(home = homedir8()) {
-  return join10(localShareKeyDir(home), "local-share.pub");
+  return join11(localShareKeyDir(home), "local-share.pub");
 }
 var SPKI_ED25519_PREFIX_LEN = 12;
 function ensureLocalShareKeypair(home = homedir8()) {
   const privPath = localSharePrivKeyPath(home);
-  if (existsSync16(privPath)) return;
+  if (existsSync17(privPath)) return;
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const privPem = privateKey.export({ format: "pem", type: "pkcs8" });
   const pubPem = publicKey.export({ format: "pem", type: "spki" });
@@ -7397,16 +7517,16 @@ function ensureLocalShareKeypair(home = homedir8()) {
   writeFileSync8(localSharePubKeyPath(home), pubPem, { mode: 420 });
 }
 function readLocalSharePublicKeyRaw(home = homedir8()) {
-  const pubPem = readFileSync10(localSharePubKeyPath(home), "utf-8");
+  const pubPem = readFileSync11(localSharePubKeyPath(home), "utf-8");
   const der = createPublicKey2(pubPem).export({ format: "der", type: "spki" });
   return Uint8Array.from(der.subarray(SPKI_ED25519_PREFIX_LEN));
 }
 function localSharePubkeyFingerprint(home = homedir8()) {
-  return createHash5("sha256").update(Buffer.from(readLocalSharePublicKeyRaw(home))).digest("hex");
+  return createHash6("sha256").update(Buffer.from(readLocalSharePublicKeyRaw(home))).digest("hex");
 }
 function signSharedMemoryEnvelope(body, home = homedir8()) {
   ensureLocalShareKeypair(home);
-  const privPem = readFileSync10(localSharePrivKeyPath(home), "utf-8");
+  const privPem = readFileSync11(localSharePrivKeyPath(home), "utf-8");
   const privKey = createPrivateKey(privPem);
   const canonical2 = canonicalizeSharedMemoryEnvelope(body);
   const signature = cryptoSign(null, Buffer.from(canonical2, "utf-8"), privKey).toString("base64");
@@ -7469,7 +7589,6 @@ function writeSharedAudit(db, eventType, evidence, metadata, actor = "hook") {
 }
 
 // src/shared-memory-sync.ts
-var REPO_ID_RE = /^[0-9a-f-]{36}$/;
 var SHARED_CURSOR_PREFIX = "shared_cursor:";
 var ZERO_IMPORT = { imported: 0, dropped: 0, revoked: 0, skipped: 0 };
 async function importSharedMemories(db, transport, opts = {}) {
@@ -7482,81 +7601,94 @@ async function importSharedMemories(db, transport, opts = {}) {
   if (!Array.isArray(subscribe) || subscribe.length === 0) return { ...ZERO_IMPORT };
   const ownRepoId = getRepoId(db);
   const result = { ...ZERO_IMPORT };
-  for (const subscribedLabel of subscribe) {
-    const entry = findRepoByLabel(home, subscribedLabel);
-    if (!entry || !REPO_ID_RE.test(entry.repo_id)) continue;
+  for (const entry of resolveSubscriptions(subscribe, ownRepoId, home).repos) {
     const originRepoId = entry.repo_id;
-    if (ownRepoId && originRepoId === ownRepoId) continue;
     const pinned = getSharedPin(db, originRepoId) ?? tofuPinSharedFingerprint(db, originRepoId, entry.pubkey_fingerprint);
     const cursorKey2 = SHARED_CURSOR_PREFIX + originRepoId;
-    const since = parseCursor2(getMemoryMeta(db, cursorKey2));
+    const cursor = parseCursor2(getMemoryMeta(db, cursorKey2));
+    const remembers = hasTable(db, "shared_memory_processed");
     let envelopes;
     try {
-      envelopes = await transport.fetchSince(originRepoId, since);
+      envelopes = await transport.fetchNew(
+        originRepoId,
+        ({ seq, hash }) => remembers ? isProcessed(db, originRepoId, hash) : seq <= cursor
+      );
     } catch {
       continue;
     }
-    let maxSeq = since;
-    const advancePast = (env) => {
-      if (typeof env.seq === "number" && env.seq > maxSeq) maxSeq = env.seq;
-    };
+    let maxSeq = cursor;
     for (const env of envelopes) {
-      const verdict = verifyLocalShareEnvelope(env, pinned, home);
-      if (verdict.kind !== "valid") {
+      let seen;
+      try {
+        seen = takeEnvelope(db, env, { entry, pinned, home, nowEpoch, ownRepoId, remembers });
+      } catch (err) {
+        if (isDatabaseError(err)) throw err;
+        dropOnce(db, "unreadable", { origin: originRepoId, seq: env.seq });
         result.dropped += 1;
-        drop(db, "bad_signature", { kind: verdict.kind, origin: originRepoId });
-        if (verdict.kind === "bad_signature") advancePast(env);
         continue;
       }
-      if (!hasSignedLoadBearingKeys(env)) {
-        result.dropped += 1;
-        drop(db, "unsigned_field", { origin: originRepoId });
-        advancePast(env);
-        continue;
-      }
-      if (env.origin_repo_id !== originRepoId) {
-        result.dropped += 1;
-        drop(db, "origin_mismatch", { expected: originRepoId, got: env.origin_repo_id });
-        advancePast(env);
-        continue;
-      }
-      if (ownRepoId && env.origin_repo_id === ownRepoId) {
-        result.dropped += 1;
-        advancePast(env);
-        continue;
-      }
-      advancePast(env);
-      for (const revokedHash of parseStringArray(env.revokes_json)) {
-        if (applyRevocation(db, revokedHash, nowEpoch)) result.revoked += 1;
-      }
-      const originLabel = deriveRepoLabel(entry.label);
-      for (const rec of parseRecords(env.records_json)) {
-        if (!isWellFormedRecord(rec)) {
-          result.dropped += 1;
-          drop(db, "malformed_record", { origin: originRepoId });
-          continue;
-        }
-        const computed = hashSharedMemoryRecord(stripHash(rec));
-        if (computed !== rec.record_hash) {
-          result.dropped += 1;
-          drop(db, "record_hash_mismatch", { origin: originRepoId });
-          continue;
-        }
-        if (pendingExists(db, rec.record_hash)) {
-          result.skipped += 1;
-          continue;
-        }
-        insertPending(db, rec, env, originRepoId, originLabel, nowEpoch);
-        result.imported += 1;
-        writeSharedAudit(db, "shared_memory_imported", `pending from ${originLabel}`, {
-          record_hash: rec.record_hash,
-          origin_repo_id: originRepoId
-        });
-      }
+      result.imported += seen.imported;
+      result.dropped += seen.dropped;
+      result.revoked += seen.revoked;
+      result.skipped += seen.skipped;
+      if (seen.valid && env.seq > maxSeq) maxSeq = env.seq;
     }
-    if (maxSeq > since) setMemoryMeta(db, cursorKey2, String(maxSeq));
+    if (maxSeq > cursor) setMemoryMeta(db, cursorKey2, String(maxSeq));
   }
   return result;
+}
+function takeEnvelope(db, env, { entry, pinned, home, nowEpoch, ownRepoId, remembers }) {
+  const originRepoId = entry.repo_id;
+  const result = { ...ZERO_IMPORT, valid: false };
+  const hash = envelopeContentHash(env);
+  const markProcessed = (h) => {
+    if (remembers) db.prepare(`INSERT OR IGNORE INTO shared_memory_processed (origin_repo_id, hash) VALUES (?, ?)`).run(originRepoId, h);
+  };
+  const dropWhole = (reason, meta) => {
+    dropOnce(db, reason, { ...meta, envelope: hash });
+    return { ...result, dropped: 1 };
+  };
+  return db.transaction(() => {
+    const verdict = verifyLocalShareEnvelope(env, pinned, home);
+    if (verdict.kind !== "valid") {
+      if (verdict.kind === "bad_signature" || verdict.kind === "missing_signature") markProcessed(hash);
+      return dropWhole("bad_signature", { kind: verdict.kind, origin: originRepoId });
+    }
+    markProcessed(hash);
+    if (!hasSignedLoadBearingKeys(env)) return dropWhole("unsigned_field", { origin: originRepoId });
+    if (env.origin_repo_id !== originRepoId) {
+      return dropWhole("origin_mismatch", { expected: originRepoId, got: env.origin_repo_id });
+    }
+    if (ownRepoId && env.origin_repo_id === ownRepoId) return { ...result, dropped: 1 };
+    result.valid = true;
+    for (const revokedHash of parseStringArray(env.revokes_json)) {
+      if (applyRevocation(db, revokedHash, nowEpoch)) result.revoked += 1;
+      else if (!pendingExists(db, revokedHash)) markProcessed(revokedHash);
+    }
+    if (result.revoked > 0) releaseEnvelopes(db);
+    const originLabel = deriveRepoLabel(entry.label);
+    const fresh = [];
+    for (const rec of parseRecords(env.records_json)) {
+      if (!isWellFormedRecord(rec)) {
+        result.dropped += 1;
+        drop(db, "malformed_record", { origin: originRepoId });
+        continue;
+      }
+      const computed = hashSharedMemoryRecord(stripHash(rec));
+      if (computed !== rec.record_hash) {
+        result.dropped += 1;
+        drop(db, "record_hash_mismatch", { origin: originRepoId });
+        continue;
+      }
+      if (pendingExists(db, rec.record_hash) || remembers && isProcessed(db, originRepoId, rec.record_hash)) {
+        result.skipped += 1;
+        continue;
+      }
+      fresh.push(rec);
+    }
+    if (fresh.length > 0) result.imported = insertPending(db, fresh, env, originRepoId, originLabel, nowEpoch);
+    return result;
+  }).immediate();
 }
 var SIGNED_LOAD_BEARING_KEYS = ["origin_repo_id", "records_json", "revokes_json"];
 function hasSignedLoadBearingKeys(env) {
@@ -7584,11 +7716,6 @@ function parseRecords(json) {
     return [];
   }
 }
-function isWellFormedRecord(r2) {
-  if (!r2 || typeof r2 !== "object") return false;
-  const o = r2;
-  return typeof o.record_hash === "string" && typeof o.type === "string" && typeof o.title === "string" && typeof o.detail === "string" && typeof o.importance === "number" && typeof o.created_at_epoch === "number" && (o.superseded_by_hash === null || typeof o.superseded_by_hash === "string");
-}
 function stripHash(r2) {
   return {
     type: r2.type,
@@ -7609,12 +7736,53 @@ function loadPending(db, recordHash) {
            FROM shared_memory_pending WHERE record_hash = ? LIMIT 1`
   ).get(recordHash) ?? null;
 }
-function insertPending(db, rec, env, originRepoId, originLabel, nowEpoch) {
-  db.prepare(
+function insertPending(db, recs, env, originRepoId, originLabel, nowEpoch) {
+  const insert = db.prepare(
     `INSERT OR IGNORE INTO shared_memory_pending
        (record_hash, origin_repo_id, origin_repo_label, envelope_raw, record_json, received_at_epoch)
      VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(rec.record_hash, originRepoId, originLabel, JSON.stringify(env), JSON.stringify(rec), nowEpoch);
+  );
+  return db.transaction(() => {
+    let ref = JSON.stringify(env);
+    if (hasTable(db, "shared_memory_envelopes")) {
+      const hash = envelopeContentHash(env);
+      db.prepare(`INSERT OR IGNORE INTO shared_memory_envelopes (hash, envelope) VALUES (?, ?)`).run(hash, ref);
+      ref = hash;
+    }
+    let inserted = 0;
+    for (const rec of recs) {
+      const r2 = insert.run(rec.record_hash, originRepoId, originLabel, ref, JSON.stringify(rec), nowEpoch);
+      if (r2.changes === 0) continue;
+      inserted += 1;
+      writeSharedAudit(db, "shared_memory_imported", `pending from ${originLabel}`, {
+        record_hash: rec.record_hash,
+        origin_repo_id: originRepoId
+      });
+    }
+    return inserted;
+  }).immediate();
+}
+function isDatabaseError(err) {
+  return /SQLITE/.test(String(err?.code));
+}
+function hasTable(db, name) {
+  return !!db.prepare(`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?`).get(name);
+}
+function isProcessed(db, originRepoId, hash) {
+  return !!db.prepare(`SELECT 1 FROM shared_memory_processed WHERE origin_repo_id = ? AND hash = ?`).get(originRepoId, hash);
+}
+function releaseEnvelopes(db) {
+  db.transaction(() => {
+    db.prepare(
+      `UPDATE shared_memory_pending SET envelope_raw = ''
+        WHERE (refused_at_epoch IS NOT NULL OR expired_at_epoch IS NOT NULL) AND envelope_raw <> ''`
+    ).run();
+    if (!hasTable(db, "shared_memory_envelopes")) return;
+    db.prepare(
+      `DELETE FROM shared_memory_envelopes
+        WHERE hash NOT IN (SELECT envelope_raw FROM shared_memory_pending WHERE length(envelope_raw) = 64)`
+    ).run();
+  }).immediate();
 }
 function applyRevocation(db, recordHash, nowEpoch) {
   const row = loadPending(db, recordHash);
@@ -7640,11 +7808,15 @@ function drop(db, reason, meta) {
   recordTelemetry(db, "shared_memory_dropped", { reason, ...meta });
   writeSharedAudit(db, "shared_memory_dropped", `dropped: ${reason}`, { reason, ...meta });
 }
+function dropOnce(db, reason, meta) {
+  const before = db.prepare(`SELECT 1 FROM audit_log WHERE event_type = 'shared_memory_dropped' AND metadata = ? LIMIT 1`).get(JSON.stringify({ reason, ...meta }));
+  if (!before) drop(db, reason, meta);
+}
 
 // src/shared-memory-export.ts
 init_config();
 import { homedir as homedir11 } from "os";
-import { join as join11, dirname as dirname14 } from "path";
+import { join as join12, dirname as dirname14 } from "path";
 import { mkdirSync as mkdirSync12, chmodSync as chmodSync7, writeFileSync as writeFileSync9, renameSync as renameSync5, openSync as openSync4, fsyncSync as fsyncSync3, closeSync as closeSync4 } from "fs";
 init_memory_db();
 var DEFAULT_EXPORT_CAPS = {
@@ -7653,14 +7825,18 @@ var DEFAULT_EXPORT_CAPS = {
   maxTotalBytes: 512e3
 };
 var EXPORT_SEQ_KEY = "shared_export_seq";
+var UNSENT_KEY = "shared_export_unsent";
+var LEASE_KEY = "shared_export_lease";
+var LEASE_SEC = 60;
+var IMPORTANCES = [1, 2, 3, 4, 5];
 var BACKUP_DONE_KEY = "shared_backup_at";
 function zero(enabled) {
   return { enabled, published: false, exported: 0, refused: 0, refusals: [], seq: null };
 }
 function ensureSharingBackup(db, repoId, home, nowEpoch, backupDirOverride) {
   if (getMemoryMeta(db, BACKUP_DONE_KEY)) return;
-  const backupDir = backupDirOverride ?? join11(home, ".massu", "shared", "backups", repoId);
-  const dest = join11(backupDir, `memory-${nowEpoch}.db`);
+  const backupDir = backupDirOverride ?? join12(home, ".massu", "shared", "backups", repoId);
+  const dest = join12(backupDir, `memory-${nowEpoch}.db`);
   const snapshot = db.serialize();
   mkdirSync12(dirname14(dest), { recursive: true, mode: 448 });
   const tmp = `${dest}.tmp-${process.pid}`;
@@ -7672,6 +7848,27 @@ function ensureSharingBackup(db, repoId, home, nowEpoch, backupDirOverride) {
   chmodSync7(dest, 384);
   setMemoryMeta(db, BACKUP_DONE_KEY, String(nowEpoch));
 }
+function toExportRecord(r2, home, caps = DEFAULT_EXPORT_CAPS) {
+  if (!isLocalOrigin(r2.origin)) return { refusal: "non_local_origin" };
+  const title = r2.title ?? "";
+  const detail = r2.detail ?? "";
+  const sTitle = containsSecret(title);
+  const sDetail = containsSecret(detail);
+  if (sTitle.matched || sDetail.matched) return { refusal: `secret:${sTitle.patternName ?? sDetail.patternName}` };
+  if (home && (title.includes(home) || detail.includes(home))) return { refusal: "home_path" };
+  const base = {
+    type: r2.type,
+    title,
+    detail,
+    importance: r2.importance,
+    created_at_epoch: r2.created_at_epoch,
+    superseded_by_hash: null
+  };
+  const record = { ...base, record_hash: hashSharedMemoryRecord(base) };
+  const bytes = Buffer.byteLength(JSON.stringify(record), "utf-8");
+  if (bytes > Math.min(caps.maxBytesPerRecord, caps.maxTotalBytes - 2)) return { refusal: "record_too_large" };
+  return { record, bytes };
+}
 async function exportSharedMemories(db, transport, opts = {}) {
   const home = opts.home ?? homedir11();
   const nowEpoch = opts.nowEpoch ?? Math.floor(Date.now() / 1e3);
@@ -7681,6 +7878,17 @@ async function exportSharedMemories(db, transport, opts = {}) {
   if (!shareEnabled) return zero(false);
   const tier = opts.tier ?? getCachedTierReadOnly(db);
   if (!entitledForCrossRepoSurfacing(tier)) return zero(true);
+  db.prepare(
+    `UPDATE memory_meta SET value = '' WHERE key = ? AND CAST(substr(value, instr(value, ':') + 1) AS INTEGER) > ?`
+  ).run(LEASE_KEY, Math.floor(Date.now() / 1e3) + LEASE_SEC);
+  if (!tryAcquireMetaLease(db, LEASE_KEY, LEASE_SEC)) return zero(true);
+  try {
+    return await exportUnderLease(db, transport, home, nowEpoch, caps, opts.backupDir);
+  } finally {
+    releaseMetaLease(db, LEASE_KEY);
+  }
+}
+async function exportUnderLease(db, transport, home, nowEpoch, caps, backupDir) {
   const repoId = getRepoId(db) ?? mintRepoId(db);
   const label = getRepoLabel();
   ensureLocalShareKeypair(home);
@@ -7696,7 +7904,7 @@ async function exportSharedMemories(db, transport, opts = {}) {
     home
   );
   try {
-    ensureSharingBackup(db, repoId, home, nowEpoch, opts.backupDir);
+    ensureSharingBackup(db, repoId, home, nowEpoch, backupDir);
   } catch (err) {
     recordTelemetry(db, "shared_memory_export_refused", {
       reason: "backup_failed",
@@ -7705,113 +7913,191 @@ async function exportSharedMemories(db, transport, opts = {}) {
     auditExportRefused(db, null, "backup_failed");
     return { ...zero(true), refused: 1, refusals: [{ observation_id: null, reason: "backup_failed" }] };
   }
-  const rows = db.prepare(
+  await catchUpWithOutbox(db, transport, repoId, home, nowEpoch);
+  const page = db.prepare(
     `SELECT id, type, title, detail, importance, created_at_epoch, origin
-         FROM observations
-        WHERE shareable = 1
-        ORDER BY id
-        LIMIT ?`
-  ).all(caps.maxRecords + 1);
-  if (rows.length > caps.maxRecords) {
-    recordTelemetry(db, "shared_memory_export_refused", { reason: "too_many_records", count: rows.length });
-    auditExportRefused(db, null, "too_many_records");
-    return { ...zero(true), refused: 1, refusals: [{ observation_id: null, reason: "too_many_records" }] };
-  }
-  const wasExported = db.prepare(`SELECT 1 FROM shared_memory_outbound WHERE record_hash = ? LIMIT 1`);
-  const refusals = [];
-  const records = [];
-  const outboundInserts = [];
-  for (const r2 of rows) {
-    if (!isLocalOrigin(r2.origin)) {
-      refusals.push({ observation_id: r2.id, reason: "non_local_origin" });
-      auditExportRefused(db, r2.id, "non_local_origin");
-      continue;
-    }
-    const title = r2.title ?? "";
-    const detail = r2.detail ?? "";
-    const sTitle = containsSecret(title);
-    const sDetail = containsSecret(detail);
-    if (sTitle.matched || sDetail.matched) {
-      const reason = `secret:${sTitle.patternName ?? sDetail.patternName}`;
-      refusals.push({ observation_id: r2.id, reason });
-      auditExportRefused(db, r2.id, reason);
-      continue;
-    }
-    if (home && (title.includes(home) || detail.includes(home))) {
-      refusals.push({ observation_id: r2.id, reason: "home_path" });
-      auditExportRefused(db, r2.id, "home_path");
-      continue;
-    }
-    const base = {
-      type: r2.type,
-      title,
-      detail,
-      importance: r2.importance,
-      created_at_epoch: r2.created_at_epoch,
-      superseded_by_hash: null
-    };
-    const record_hash = hashSharedMemoryRecord(base);
-    if (wasExported.get(record_hash)) continue;
-    const recordBytes = Buffer.byteLength(JSON.stringify({ ...base, record_hash }), "utf-8");
-    if (recordBytes > caps.maxBytesPerRecord) {
-      refusals.push({ observation_id: r2.id, reason: "record_too_large" });
-      auditExportRefused(db, r2.id, "record_too_large");
-      continue;
-    }
-    records.push({ ...base, record_hash });
-    outboundInserts.push({ hash: record_hash, id: r2.id });
-  }
-  const revokeRows = db.prepare(
-    `SELECT o.record_hash AS h
-         FROM shared_memory_outbound o
-         JOIN observations obs ON obs.id = o.observation_id
-        WHERE o.revoked_at_epoch IS NULL
-          AND obs.expired_at IS NOT NULL
-        LIMIT ?`
-  ).all(caps.maxRecords);
-  const revokedHashes = revokeRows.map((r2) => r2.h);
-  if (records.length === 0 && revokedHashes.length === 0) {
-    return { ...zero(true), refused: refusals.length, refusals };
-  }
-  const recordsJson = JSON.stringify(records);
-  if (Buffer.byteLength(recordsJson, "utf-8") > caps.maxTotalBytes) {
-    recordTelemetry(db, "shared_memory_export_refused", { reason: "envelope_too_large" });
-    auditExportRefused(db, null, "envelope_too_large");
-    return { ...zero(true), refused: refusals.length + 1, refusals: [...refusals, { observation_id: null, reason: "envelope_too_large" }] };
-  }
-  const seq = nextSeq(db);
-  const body = {
-    kind: SHARED_MEMORY_KIND,
-    origin_repo_id: repoId,
-    origin_repo_label: label,
-    seq,
-    issued_at: new Date(nowEpoch * 1e3).toISOString(),
-    records_json: recordsJson,
-    revokes_json: JSON.stringify(revokedHashes)
-  };
-  const envelope = signSharedMemoryEnvelope(body, home);
-  await transport.publish(envelope);
-  const insertOutbound = db.prepare(
-    `INSERT OR IGNORE INTO shared_memory_outbound (record_hash, observation_id, origin_repo_id, seq, exported_at_epoch)
-     VALUES (?, ?, ?, ?, ?)`
+       FROM observations
+      WHERE shareable = 1 AND id > ?
+      ORDER BY id
+      LIMIT ?`
   );
+  const sent = db.prepare(
+    `SELECT 1 FROM shared_memory_outbound
+      WHERE record_hash IN (${IMPORTANCES.map(() => "?").join(", ")})
+        AND (revoked_at_epoch IS NULL OR record_hash = ?
+             OR EXISTS (SELECT 1 FROM observations WHERE id = ? AND expired_at IS NOT NULL))
+      LIMIT 1`
+  );
+  const hashesOf = ({ record_hash: _, ...rest }) => IMPORTANCES.map((importance) => hashSharedMemoryRecord({ ...rest, importance }));
+  const wasExported = ({ record, id }) => !!sent.get(...hashesOf(record), record.record_hash, id);
+  const seen = /* @__PURE__ */ new Set();
+  const audited = auditedRefusals(db);
+  const refusals = [];
+  const batches = [];
+  let batchBytes = 0;
+  let rows;
+  let lastId = 0;
+  while ((rows = page.all(lastId, caps.maxRecords)).length > 0) {
+    for (const r2 of rows) {
+      lastId = r2.id;
+      const out = toExportRecord(r2, home, caps);
+      if ("refusal" in out) {
+        refusals.push({ observation_id: r2.id, reason: out.refusal });
+        if (!audited.has(refusalMetadata(r2.id, out.refusal))) auditExportRefused(db, r2.id, out.refusal);
+        continue;
+      }
+      const [text] = hashesOf(out.record);
+      if (seen.has(text) || wasExported({ record: out.record, id: r2.id })) continue;
+      seen.add(text);
+      const last = batches.at(-1);
+      if (last && last.length < caps.maxRecords && batchBytes + 1 + out.bytes <= caps.maxTotalBytes) {
+        last.push({ record: out.record, id: r2.id });
+        batchBytes += 1 + out.bytes;
+      } else {
+        batches.push([{ record: out.record, id: r2.id }]);
+        batchBytes = 2 + out.bytes;
+      }
+    }
+  }
+  const revokePage = db.prepare(
+    `SELECT o.record_hash AS h
+       FROM shared_memory_outbound o
+       JOIN observations obs ON obs.id = o.observation_id
+      WHERE o.revoked_at_epoch IS NULL
+        AND obs.expired_at IS NOT NULL
+      LIMIT ?`
+  );
+  const twin = `SELECT t.id FROM observations o
+      JOIN observations t ON t.created_at_epoch = o.created_at_epoch AND t.type = o.type
+       AND t.title = o.title AND COALESCE(t.detail, '') = COALESCE(o.detail, '')
+     WHERE o.id = shared_memory_outbound.observation_id AND o.expired_at IS NOT NULL
+       AND t.expired_at IS NULL AND t.shareable = 1`;
+  const followTwin = db.prepare(
+    `UPDATE shared_memory_outbound SET observation_id = (${twin} LIMIT 1) WHERE revoked_at_epoch IS NULL AND EXISTS (${twin})`
+  );
+  const insertOutbound = prepareInsertOutbound(db);
   const markRevoked = db.prepare(
     `UPDATE shared_memory_outbound SET revoked_at_epoch = ? WHERE record_hash = ? AND revoked_at_epoch IS NULL`
   );
-  const commit = db.transaction(() => {
-    for (const o of outboundInserts) insertOutbound.run(o.hash, o.id, repoId, seq, nowEpoch);
-    for (const h of revokedHashes) markRevoked.run(nowEpoch, h);
+  const result = { ...zero(true), refused: refusals.length, refusals };
+  const stage = db.transaction((batch) => {
+    if (getMemoryMeta(db, UNSENT_KEY)) return null;
+    const fresh = batch.filter((b) => !wasExported(b));
+    followTwin.run();
+    const revokedHashes = revokePage.all(caps.maxRecords).map((r2) => r2.h);
+    if (fresh.length === 0 && revokedHashes.length === 0) return { sent: 0, seq: null };
+    const seq = lastSeq(db) + 1;
+    const body = {
+      kind: SHARED_MEMORY_KIND,
+      origin_repo_id: repoId,
+      origin_repo_label: label,
+      seq,
+      issued_at: new Date(nowEpoch * 1e3).toISOString(),
+      records_json: JSON.stringify(fresh.map((b) => b.record)),
+      revokes_json: JSON.stringify(revokedHashes)
+    };
     setMemoryMeta(db, EXPORT_SEQ_KEY, String(seq));
+    setMemoryMeta(db, UNSENT_KEY, JSON.stringify(signSharedMemoryEnvelope(body, home)));
+    for (const b of fresh) insertOutbound.run(b.record.record_hash, b.id, repoId, seq, nowEpoch);
+    for (const h of revokedHashes) markRevoked.run(nowEpoch, h);
+    return { sent: fresh.length, seq };
   });
-  commit();
-  recordTelemetry(db, "shared_memory_exported", { count: records.length, revoked: revokedHashes.length, seq });
-  auditExported(db, records.length, seq);
-  return { enabled: true, published: true, exported: records.length, refused: refusals.length, refusals, seq };
+  for (let i = 0; ; ) {
+    const sentSeq = await sendUnsent(db, transport);
+    if (sentSeq !== null) {
+      result.published = true;
+      result.seq = sentSeq;
+    }
+    const staged = stage.immediate(batches[i] ?? []);
+    if (!staged) continue;
+    if (staged.seq === null && i >= batches.length) break;
+    i += 1;
+    result.exported += staged.sent;
+  }
+  return result;
 }
-function nextSeq(db) {
+async function sendUnsent(db, transport) {
+  const raw = getMemoryMeta(db, UNSENT_KEY);
+  if (!raw) return null;
+  const env = JSON.parse(raw);
+  await transport.publish(env);
+  clearUnsent(db, raw, env);
+  return env.seq;
+}
+function clearUnsent(db, raw, env) {
+  const cleared = db.prepare(`UPDATE memory_meta SET value = '' WHERE key = ? AND value = ?`).run(UNSENT_KEY, raw);
+  if (cleared.changes === 0) return;
+  const count = JSON.parse(env.records_json).length;
+  const revoked = JSON.parse(env.revokes_json).length;
+  recordTelemetry(db, "shared_memory_exported", { count, revoked, seq: env.seq });
+  auditExported(db, count, env.seq);
+}
+async function catchUpWithOutbox(db, transport, repoId, home, nowEpoch) {
+  const fingerprint = localSharePubkeyFingerprint(home);
+  const isOwn = (e) => {
+    try {
+      return e.origin_repo_id === repoId && verifyLocalShareEnvelope(e, fingerprint, home).kind === "valid" && Array.isArray(JSON.parse(e.records_json));
+    } catch {
+      return false;
+    }
+  };
+  const raw = getMemoryMeta(db, UNSENT_KEY);
+  const unsent = raw ? parseUnsent(raw) : null;
+  const oldKey = unsent !== null && unsent._signature_pubkey_fingerprint !== fingerprint;
+  const unusable = !!raw && (unsent === null || !oldKey && !isOwn(unsent));
+  const since = unusable ? 0 : Math.min(lastSeq(db), unsent ? unsent.seq - 1 : Infinity);
+  const newer = (await transport.fetchNew(repoId, ({ seq }) => seq <= since)).filter(isOwn);
+  const insertOutbound = prepareInsertOutbound(db);
+  const source = db.prepare(
+    `SELECT id FROM observations
+      WHERE created_at_epoch = ? AND type = ? AND title = ? AND COALESCE(detail, '') = ?
+      ORDER BY shareable DESC, id LIMIT 1`
+  );
+  db.transaction(() => {
+    let highest = Math.max(lastSeq(db), ...newer.map((e) => e.seq));
+    if (raw && getMemoryMeta(db, UNSENT_KEY) === raw) {
+      if (unusable) {
+        setMemoryMeta(db, UNSENT_KEY, "");
+        db.prepare(`DELETE FROM shared_memory_outbound`).run();
+        auditExportRefused(db, null, "unsent_unreadable");
+      } else if (unsent && newer.some((e) => e._signature === unsent._signature)) {
+        clearUnsent(db, raw, unsent);
+      } else if (unsent) {
+        const overtaken = newer.some((e) => e.seq >= unsent.seq);
+        if (overtaken) highest += 1;
+        if (overtaken || oldKey) {
+          const seq = overtaken ? highest : unsent.seq;
+          setMemoryMeta(db, UNSENT_KEY, JSON.stringify(signSharedMemoryEnvelope({ ...unsent, seq }, home)));
+        }
+      }
+    }
+    if (highest > lastSeq(db)) setMemoryMeta(db, EXPORT_SEQ_KEY, String(highest));
+    for (const e of newer) {
+      for (const r2 of JSON.parse(e.records_json).filter(isWellFormedRecord)) {
+        const row = source.get(r2.created_at_epoch, r2.type, r2.title, r2.detail);
+        if (row) insertOutbound.run(r2.record_hash, row.id, repoId, e.seq, nowEpoch);
+      }
+    }
+  }).immediate();
+}
+function parseUnsent(raw) {
+  try {
+    const env = JSON.parse(raw);
+    const lists = [JSON.parse(env.records_json), JSON.parse(env.revokes_json)];
+    return Number.isSafeInteger(env.seq) && lists.every(Array.isArray) ? env : null;
+  } catch {
+    return null;
+  }
+}
+function prepareInsertOutbound(db) {
+  return db.prepare(
+    `INSERT OR IGNORE INTO shared_memory_outbound (record_hash, observation_id, origin_repo_id, seq, exported_at_epoch)
+     VALUES (?, ?, ?, ?, ?)`
+  );
+}
+function lastSeq(db) {
   const raw = getMemoryMeta(db, EXPORT_SEQ_KEY);
-  const last = raw !== null && Number.isInteger(Number(raw)) ? Number(raw) : 0;
-  return last + 1;
+  return raw !== null && Number.isInteger(Number(raw)) ? Number(raw) : 0;
 }
 function auditExported(db, count, seq) {
   writeSharedAudit(db, "shared_memory_exported", `exported ${count} record(s) at seq ${seq}`, { count, seq });
@@ -7819,32 +8105,36 @@ function auditExported(db, count, seq) {
 function auditExportRefused(db, obsId, reason) {
   writeSharedAudit(db, "shared_memory_export_refused", `export refused: ${reason}`, { observation_id: obsId, reason });
 }
+function auditedRefusals(db) {
+  const { all } = db.prepare(`SELECT json_group_array(DISTINCT metadata) AS "all" FROM audit_log WHERE event_type = 'shared_memory_export_refused'`).get();
+  return new Set(JSON.parse(all));
+}
+function refusalMetadata(obsId, reason) {
+  return JSON.stringify({ observation_id: obsId, reason });
+}
 
 // src/shared-memory-transport.ts
+init_safe_write();
 import {
   chmodSync as chmodSync8,
-  existsSync as existsSync17,
+  existsSync as existsSync18,
   mkdirSync as mkdirSync13,
   readdirSync as readdirSync2,
-  readFileSync as readFileSync11
+  readFileSync as readFileSync12
 } from "fs";
 import { homedir as homedir12 } from "os";
-import { join as join12 } from "path";
-import { createHash as createHash6 } from "crypto";
+import { join as join13 } from "path";
 var REPO_ID_PATH_RE = /^[0-9a-f-]{36}$/;
 var CONTENT_HASH_RE = /^[0-9a-f]{64}$/;
 function sharedRootDir(home = homedir12()) {
-  return join12(home, ".massu", "shared");
+  return join13(home, ".massu", "shared");
 }
 function outboxDirFor(originRepoId, home = homedir12()) {
   if (!REPO_ID_PATH_RE.test(originRepoId)) {
     throw new Error(`refusing to use an unvalidated repo_id as a path component: ${originRepoId}`);
   }
-  const rel = join12("outbox", originRepoId);
+  const rel = join13("outbox", originRepoId);
   return assertContainedIn(sharedRootDir(home), rel, { allowNested: true });
-}
-function envelopeContentHash(env) {
-  return createHash6("sha256").update(JSON.stringify(env), "utf-8").digest("hex");
 }
 var LocalFsTransport = class {
   constructor(home = homedir12()) {
@@ -7862,7 +8152,7 @@ var LocalFsTransport = class {
     atomicWriteFileSync(dest, JSON.stringify(env, null, 2));
     chmodSync8(dest, 384);
   }
-  async fetchSince(originRepoId, sinceSeq) {
+  async fetchNew(originRepoId, isKnown) {
     if (!REPO_ID_PATH_RE.test(originRepoId)) return [];
     let dir;
     try {
@@ -7870,20 +8160,23 @@ var LocalFsTransport = class {
     } catch {
       return [];
     }
-    if (!existsSync17(dir)) return [];
+    if (!existsSync18(dir)) return [];
     const out = [];
     for (const name of readdirSync2(dir)) {
       if (!name.endsWith(".json")) continue;
-      const seqFromName = parseSeqPrefix(name);
-      if (seqFromName !== null && seqFromName <= sinceSeq) continue;
+      const named = parseEnvelopeName(name);
+      if (named && isKnown(named)) continue;
       let env;
+      let hash;
       try {
         const p = assertContainedIn(dir, name, { allowNested: false });
-        env = JSON.parse(readFileSync11(p, "utf-8"));
+        env = JSON.parse(readFileSync12(p, "utf-8"));
+        if (typeof env?.seq !== "number") continue;
+        hash = envelopeContentHash(env);
       } catch {
         continue;
       }
-      if (typeof env?.seq === "number" && env.seq > sinceSeq) out.push(env);
+      if (!isKnown({ seq: env.seq, hash })) out.push(env);
     }
     out.sort((a, b) => a.seq - b.seq);
     return out;
@@ -7893,9 +8186,9 @@ function seqPrefix(seq) {
   const s = Number.isInteger(seq) && seq >= 0 ? seq : 0;
   return String(s).padStart(16, "0");
 }
-function parseSeqPrefix(name) {
-  const m = name.match(/^(\d{1,16})-/);
-  return m ? Number(m[1]) : null;
+function parseEnvelopeName(name) {
+  const m = name.match(/^(\d{16})-([0-9a-f]{64})\.json$/);
+  return m ? { seq: Number(m[1]), hash: m[2] } : null;
 }
 
 // src/hooks/session-end.ts
@@ -8616,11 +8909,11 @@ ${d.decision}`.trim(),
 // src/memory-consolidate.ts
 init_memory_db();
 import { createHash as createHash8 } from "crypto";
-import { existsSync as existsSync18, mkdirSync as mkdirSync14, writeFileSync as writeFileSync10 } from "fs";
-import { join as join13 } from "path";
+import { existsSync as existsSync19, mkdirSync as mkdirSync14, writeFileSync as writeFileSync10 } from "fs";
+import { join as join14 } from "path";
 init_memory_embedder();
 init_memory_vector();
-var LEASE_KEY = "consolidate_lease";
+var LEASE_KEY2 = "consolidate_lease";
 var DEDUPE_CURSOR = "consolidate_cursor_dedupe";
 var MAX_ROWS_PER_STAGE = 500;
 function emptyResult() {
@@ -8640,11 +8933,11 @@ function emptyResult() {
   };
 }
 function acquireLease(db, now, ttlSec) {
-  return tryAcquireMetaLease(db, LEASE_KEY, ttlSec, now);
+  return tryAcquireMetaLease(db, LEASE_KEY2, ttlSec, now);
 }
 function releaseLease(db) {
   try {
-    releaseMetaLease(db, LEASE_KEY);
+    releaseMetaLease(db, LEASE_KEY2);
   } catch {
   }
 }
@@ -8778,7 +9071,7 @@ ${r2.detail ?? ""}`.trim());
     }
     clusters.push(cluster);
   }
-  const candidateDir = join13(projectRoot, ".massu", "rule-candidates");
+  const candidateDir = join14(projectRoot, ".massu", "rule-candidates");
   let promoted = 0;
   for (const cluster of clusters) {
     const occurrences = cluster.reduce((n, c) => n + (c.recurrence_count || 1), 0);
@@ -8791,8 +9084,8 @@ ${r2.detail ?? ""}`.trim());
 ${representative.detail}` : ""}`;
     const clusterKey = cluster.map((c) => c.title.toLowerCase().replace(/\s+/g, " ").trim()).sort().join("|");
     const promptHash = createHash8("sha256").update(clusterKey).digest("hex").slice(0, 16);
-    const candidatePath = join13(candidateDir, `${promptHash}.json`);
-    if (existsSync18(candidatePath)) continue;
+    const candidatePath = join14(candidateDir, `${promptHash}.json`);
+    if (existsSync19(candidatePath)) continue;
     if (dryRun) {
       promoted++;
       continue;
@@ -9028,6 +9321,7 @@ function describeFreePages(r2) {
 }
 
 // src/hooks/lib/is-direct-invocation.ts
+init_safe_write();
 import { fileURLToPath as fileURLToPath3, pathToFileURL } from "url";
 function isDirectInvocation(moduleUrl) {
   const entry = process.argv[1];
@@ -9481,14 +9775,14 @@ function extractFilesFromToolCall(toolName, input) {
   return [];
 }
 function readStdin() {
-  return new Promise((resolve9) => {
+  return new Promise((resolve10) => {
     let data = "";
     process.stdin.setEncoding("utf-8");
     process.stdin.on("data", (chunk) => {
       data += chunk;
     });
-    process.stdin.on("end", () => resolve9(data));
-    setTimeout(() => resolve9(data), 5e3);
+    process.stdin.on("end", () => resolve10(data));
+    setTimeout(() => resolve10(data), 5e3);
   });
 }
 if (isDirectInvocation(import.meta.url)) {

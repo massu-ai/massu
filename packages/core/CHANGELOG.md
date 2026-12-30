@@ -10,6 +10,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > redistributed under the **Apache License 2.0**. Full license + NOTICE:
 > `packages/core/assets/embedder/MODEL-LICENSE`.
 
+## [2.8.1] - 2026-12-30
+
+### Changed
+
+- **On massu.ai, only you and your organization's owner can read your session summaries, observations and
+  the files they name.** Other members see the sessions and the totals. The owner sees which files are
+  risky; for everyone else the pages and emails give the number.
+- **A shared note is changed or deleted, and a shared rule withdrawn, only by its author, an owner or an admin.**
+- **An API key stops working when its holder leaves the organization.**
+- **Backups are kept apart by project.** `massu db restore --latest` and the freshness check use only the
+  project you are in. Backups made before 2.8.1 stay where they are and are restored by name.
+- **A damaged memory database is no longer met with a restore command.** Massu says to stop and ask first.
+
+### Fixed
+
+- **Notes shared between projects arrive once and completely**, also after a restored database, an
+  interrupted session end or a new signing key. One unreadable file no longer stops the others.
+- **A restore can be undone completely**: it also keeps the writes that were not yet in the main file.
+- **A refused license key stays unused**, and the page says why it was refused.
+- **A dashboard page that could not read its data says so** instead of showing an empty list.
+- **The replay timeline counts messages from 1.** It showed the numbers they are stored under.
+
+### Removed
+
+- **The `team.privacy` settings**, which never had an effect. A config that still has them keeps working.
+
 ## [2.8.0] - 2026-12-27
 
 ### Added

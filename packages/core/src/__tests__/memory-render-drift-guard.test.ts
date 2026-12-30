@@ -152,7 +152,7 @@ describe('B-12 — ONE writer to the memory directory', () => {
       ['rule-candidate-applier.ts', 'the second writer, migrated onto the same convention (B-16)'],
       [join('lib', 'safe-write.ts'), 'the write primitive itself'],
       ['memory-index-region.ts', 'the MEMORY.md region writer, called by both'],
-      ['memory-backup.ts', 'writes to ~/.massu/memory-backups — OUTSIDE the memory dir'],
+      ['memory-backup.ts', 'writes to ~/.massu/memory-backups-by-project — OUTSIDE the memory dir'],
       [join('commands', 'memory-render-cli.ts'), 'unrender/adopt, via the same primitives'],
       // knowledge-tools.ts writes `corrections.md` — the A-09-unified corrections LOG.
       // It is NOT a rendered memory: it carries no authorship credential because Massu

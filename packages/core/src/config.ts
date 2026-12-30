@@ -155,11 +155,6 @@ const TeamConfigSchema = z.object({
     session: z.number().default(20),
     observation: z.number().default(10),
   }).optional(),
-  privacy: z.object({
-    share_file_paths: z.boolean().default(true),
-    share_code_snippets: z.boolean().default(false),
-    share_observations: z.boolean().default(true),
-  }).optional(),
 }).optional();
 export type TeamConfig = z.infer<typeof TeamConfigSchema>;
 

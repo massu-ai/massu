@@ -19,10 +19,6 @@ team:
   expertise_weights:
     session: 20
     observation: 10
-  privacy:
-    share_file_paths: true
-    share_code_snippets: false
-    share_observations: true
 ```
 
 ## How Team Knowledge Works
@@ -48,8 +44,6 @@ Massu AI detects when two developers edit the same file within a configurable ti
 This helps prevent merge conflicts and duplicated effort.
 
 ## Privacy Controls
-
-The `team.privacy` settings (`share_file_paths`, `share_code_snippets`, `share_observations`) are accepted in the config but **have no effect yet**. Do not rely on them to keep anything private.
 
 To stop sessions, summaries, observations and rules from being uploaded, set `cloud.sync.memory: false`. See [What Gets Synced](/docs/guides/cloud-setup#what-gets-synced).
 

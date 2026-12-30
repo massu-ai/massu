@@ -76,7 +76,7 @@ const SPKI_ED25519_PREFIX = Buffer.from([
 
 /**
  * Verify a server-signed FLAT envelope against the supplied bundled key. Returns a
- * tagged union; the caller decides acceptance based on its own mode. This is the
+ * tagged union, and never throws; the caller decides acceptance based on its own mode. This is the
  * single SoT for the Ed25519 verify primitive — `verifyLicenseResponse` and
  * `verifyPromotionEnvelope` are thin wrappers over it.
  */
@@ -94,38 +94,39 @@ export function verifyEd25519SignedEnvelope(
     };
   }
 
-  const sig = payload._signature;
-  const alg = payload._signature_alg;
-  const payloadKeys = payload._signature_payload_keys;
-  const sigPubkey = payload._signature_pubkey_fingerprint;
-
-  if (typeof sig !== 'string' || sig.length === 0) {
-    return { kind: 'missing_signature' };
-  }
-  if (alg !== 'ed25519') {
-    return { kind: 'error', reason: `Unsupported signature algorithm: ${alg}` };
-  }
-  if (!Array.isArray(payloadKeys) || payloadKeys.length === 0) {
-    return { kind: 'error', reason: 'Missing _signature_payload_keys' };
-  }
-  if (typeof sigPubkey === 'string' && sigPubkey !== key.fingerprintHex) {
-    // Server signed with a different pubkey than we have bundled. We surface the
-    // fingerprint so rotation can be diagnosed from observability; the caller
-    // decides whether to fail-open (transition) or hard-drop.
-    return { kind: 'unknown_pubkey', got: sigPubkey };
-  }
-
-  // Reconstruct the canonical serialization the server signed:
-  //   JSON.stringify({ k1: payload[k1], ... }, payloadKeysSorted)
-  // exactly mirroring the server's signEnvelope.
-  const canonicalObj: Record<string, unknown> = {};
-  for (const k of payloadKeys) {
-    if (typeof k !== 'string') continue;
-    canonicalObj[k] = payload[k];
-  }
-  const canonical = JSON.stringify(canonicalObj, [...payloadKeys].sort());
-
+  // Everything that touches the payload is inside: whatever it holds, the answer is a verdict.
   try {
+    const sig = payload._signature;
+    const alg = payload._signature_alg;
+    const payloadKeys = payload._signature_payload_keys;
+    const sigPubkey = payload._signature_pubkey_fingerprint;
+
+    if (typeof sig !== 'string' || sig.length === 0) {
+      return { kind: 'missing_signature' };
+    }
+    if (alg !== 'ed25519') {
+      return { kind: 'error', reason: `Unsupported signature algorithm: ${alg}` };
+    }
+    if (!Array.isArray(payloadKeys) || payloadKeys.length === 0) {
+      return { kind: 'error', reason: 'Missing _signature_payload_keys' };
+    }
+    if (typeof sigPubkey === 'string' && sigPubkey !== key.fingerprintHex) {
+      // Server signed with a different pubkey than we have bundled. We surface the
+      // fingerprint so rotation can be diagnosed from observability; the caller
+      // decides whether to fail-open (transition) or hard-drop.
+      return { kind: 'unknown_pubkey', got: sigPubkey };
+    }
+
+    // Reconstruct the canonical serialization the server signed:
+    //   JSON.stringify({ k1: payload[k1], ... }, payloadKeysSorted)
+    // exactly mirroring the server's signEnvelope.
+    const canonicalObj: Record<string, unknown> = {};
+    for (const k of payloadKeys) {
+      if (typeof k !== 'string') continue;
+      canonicalObj[k] = payload[k];
+    }
+    const canonical = JSON.stringify(canonicalObj, [...payloadKeys].sort());
+
     const der = Buffer.concat([SPKI_ED25519_PREFIX, Buffer.from(key.pubkeyBytes)]);
     const pubkey = createPublicKey({ key: der, format: 'der', type: 'spki' });
 

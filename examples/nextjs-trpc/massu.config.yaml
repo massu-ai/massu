@@ -226,10 +226,6 @@ team:
   expertise_weights:
     session: 20
     observation: 10
-  privacy:
-    share_file_paths: true
-    share_code_snippets: false
-    share_observations: true
 
 # Regression detection - feature health, test gap tracking
 regression:

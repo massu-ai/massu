@@ -37,10 +37,12 @@ import {
   tofuPinSharedFingerprint,
   deriveRepoLabel,
 } from './memory-repo-identity.ts';
-import { findRepoByLabel } from './memory-repos-registry.ts';
+import { resolveSubscriptions, type RepoRegistryEntry } from './memory-repos-registry.ts';
 import { verifyLocalShareEnvelope } from './security/local-share-verifier.ts';
 import {
+  envelopeContentHash,
   hashSharedMemoryRecord,
+  isWellFormedRecord,
   type SharedMemoryEnvelope,
   type SharedMemoryRecord,
 } from './shared-memory-envelope.ts';
@@ -49,9 +51,7 @@ import { getMemoryMeta, setMemoryMeta, recordTelemetry, createSession } from './
 import { writeSharedAudit } from './shared-memory-audit.ts';
 import type { SharedMemoryTransport } from './shared-memory-transport.ts';
 
-/** A `repo_id` may become a path/lookup key only if it is UUID-shaped (B-09/H5). */
-const REPO_ID_RE = /^[0-9a-f-]{36}$/;
-/** `memory_meta` cursor key prefix: `shared_cursor:<origin_repo_id>` (monotonic, H2). */
+/** `memory_meta` key prefix: `shared_cursor:<origin_repo_id>`, the highest number read (monotonic, H2). */
 const SHARED_CURSOR_PREFIX = 'shared_cursor:';
 /** Session that owns accepted cross-repo observations (ensured idempotently). */
 const SHARED_ACCEPT_SESSION = 'shared-memory';
@@ -90,8 +90,7 @@ interface SyncOpts {
 
 /**
  * Pull, verify, and materialize as PENDING the memories this repo subscribes to.
- * Best-effort: a transport error for one origin skips it (retried next sweep)
- * without advancing its cursor. Runs in the session-end sweep (B-08), NEVER the
+ * Best-effort: a transport error for one origin skips it (retried next sweep). Runs in the session-end sweep (B-08), NEVER the
  * recall hot path. Anything but `{ kind: 'valid' }` drops the WHOLE envelope.
  */
 export async function importSharedMemories(
@@ -112,76 +111,121 @@ export async function importSharedMemories(
   const ownRepoId = getRepoId(db); // may be null on an import-only repo
   const result: ImportResult = { ...ZERO_IMPORT };
 
-  for (const subscribedLabel of subscribe) {
-    // Resolve the subscribed LABEL to a registered repo (repo_id + trust anchor).
-    const entry = findRepoByLabel(home, subscribedLabel);
-    if (!entry || !REPO_ID_RE.test(entry.repo_id)) continue; // unregistered ⇒ un-importable
+  // Resolve each subscription to a registered repo (repo_id + trust anchor). Unregistered,
+  // self, or a label that fits several repos ⇒ nothing to import; session start and
+  // `massu memory review` report the last case.
+  for (const entry of resolveSubscriptions(subscribe, ownRepoId, home).repos) {
     const originRepoId = entry.repo_id;
-    if (ownRepoId && originRepoId === ownRepoId) continue; // self-import loop
 
     // TOFU pin (A-07): first import pins the registry's fingerprint — a DIFFERENT
     // artifact than the key file (anti-vacuity). Later imports use the stored pin.
     const pinned = getSharedPin(db, originRepoId) ?? tofuPinSharedFingerprint(db, originRepoId, entry.pubkey_fingerprint);
 
+    // Which envelopes were read decides what is read next, never their numbers: a wrong,
+    // repeated or late number cannot hide an envelope. The highest number is still kept, for
+    // an older version, and for a database whose upgrade has not run yet.
     const cursorKey = SHARED_CURSOR_PREFIX + originRepoId;
-    const since = parseCursor(getMemoryMeta(db, cursorKey));
+    const cursor = parseCursor(getMemoryMeta(db, cursorKey));
+    const remembers = hasTable(db, 'shared_memory_processed');
 
     let envelopes: SharedMemoryEnvelope[];
     try {
-      envelopes = await transport.fetchSince(originRepoId, since);
+      envelopes = await transport.fetchNew(originRepoId, ({ seq, hash }) =>
+        remembers ? isProcessed(db, originRepoId, hash) : seq <= cursor,
+      );
     } catch {
-      continue; // transport error ⇒ skip this origin, retry next sweep (cursor unmoved)
+      continue; // transport error ⇒ skip this origin, retry next sweep
     }
 
-    let maxSeq = since;
-    // A drop whose cause a re-pin/next-session CANNOT fix is PERMANENT: advance the
-    // cursor past it so a bad envelope holding the highest seq is not re-fetched and
-    // re-dropped every sweep. A `{kind:'error'}` verdict (unknown_pubkey after a key
-    // swap, or key-unavailable) is TRANSIENT/re-pinnable → do NOT advance (retry later).
-    const advancePast = (env: SharedMemoryEnvelope): void => {
-      if (typeof env.seq === 'number' && env.seq > maxSeq) maxSeq = env.seq;
-    };
+    let maxSeq = cursor;
     for (const env of envelopes) {
-      // (a) VERIFY — no transition mode. Anything but valid drops the whole envelope.
+      let seen: ReturnType<typeof takeEnvelope>;
+      try {
+        seen = takeEnvelope(db, env, { entry, pinned, home, nowEpoch, ownRepoId, remembers });
+      } catch (err) {
+        // One envelope must not stop the others: it is reported, and read again next time. A
+        // database that refuses a write is no fault of the envelope, and stops the import.
+        if (isDatabaseError(err)) throw err;
+        dropOnce(db, 'unreadable', { origin: originRepoId, seq: env.seq });
+        result.dropped += 1;
+        continue;
+      }
+      result.imported += seen.imported;
+      result.dropped += seen.dropped;
+      result.revoked += seen.revoked;
+      result.skipped += seen.skipped;
+      if (seen.valid && env.seq > maxSeq) maxSeq = env.seq;
+    }
+    if (maxSeq > cursor) setMemoryMeta(db, cursorKey, String(maxSeq));
+  }
+
+  return result;
+}
+
+interface EnvelopeContext {
+  entry: RepoRegistryEntry;
+  pinned: string;
+  home: string;
+  nowEpoch: number;
+  ownRepoId: string | null;
+  /** False while the database has no table of processed envelopes. */
+  remembers: boolean;
+}
+
+/**
+ * Take in one envelope: its withdrawals, its notes, its bytes and the mark that it was read, in
+ * ONE transaction, so that it is either read completely or read again.
+ */
+function takeEnvelope(
+  db: Database.Database,
+  env: SharedMemoryEnvelope,
+  { entry, pinned, home, nowEpoch, ownRepoId, remembers }: EnvelopeContext,
+): ImportResult & { valid: boolean } {
+  const originRepoId = entry.repo_id;
+  const result = { ...ZERO_IMPORT, valid: false };
+  const hash = envelopeContentHash(env);
+  const markProcessed = (h: string): void => {
+    if (remembers) db.prepare(`INSERT OR IGNORE INTO shared_memory_processed (origin_repo_id, hash) VALUES (?, ?)`).run(originRepoId, h);
+  };
+  const dropWhole = (reason: string, meta: Record<string, unknown>): typeof result => {
+    dropOnce(db, reason, { ...meta, envelope: hash });
+    return { ...result, dropped: 1 };
+  };
+
+  return db
+    .transaction((): typeof result => {
+      // (a) VERIFY — no transition mode. Anything but valid drops the whole envelope. An
+      //     unknown or changed key can be put right (`massu memory trust`), so such an
+      //     envelope is read again; a missing or wrong signature stays wrong.
       const verdict = verifyLocalShareEnvelope(env, pinned, home);
       if (verdict.kind !== 'valid') {
-        result.dropped += 1;
-        drop(db, 'bad_signature', { kind: verdict.kind, origin: originRepoId });
-        if (verdict.kind === 'bad_signature') advancePast(env); // permanent tamper; 'error' is re-pinnable
-        continue;
+        if (verdict.kind === 'bad_signature' || verdict.kind === 'missing_signature') markProcessed(hash);
+        return dropWhole('bad_signature', { kind: verdict.kind, origin: originRepoId });
       }
+      markProcessed(hash); // whatever follows is the same on every reading
 
       // (b) Signed-key-set check: the three load-bearing fields MUST be signed.
-      if (!hasSignedLoadBearingKeys(env)) {
-        result.dropped += 1;
-        drop(db, 'unsigned_field', { origin: originRepoId });
-        advancePast(env); // structurally permanent
-        continue;
-      }
+      if (!hasSignedLoadBearingKeys(env)) return dropWhole('unsigned_field', { origin: originRepoId });
 
       // (c) Origin match: the signed origin must be the repo we fetched from, be
       //     subscribed (it is — we resolved it from `subscribe`), and not be self.
       if (env.origin_repo_id !== originRepoId) {
-        result.dropped += 1;
-        drop(db, 'origin_mismatch', { expected: originRepoId, got: env.origin_repo_id });
-        advancePast(env); // permanent (wrong repo)
-        continue;
+        return dropWhole('origin_mismatch', { expected: originRepoId, got: env.origin_repo_id });
       }
-      if (ownRepoId && env.origin_repo_id === ownRepoId) {
-        result.dropped += 1;
-        advancePast(env); // our own echo — permanent, never re-import
-        continue;
-      }
+      if (ownRepoId && env.origin_repo_id === ownRepoId) return { ...result, dropped: 1 }; // our own echo
+      result.valid = true;
 
-      advancePast(env);
-
-      // (d) Revocations first (B-07): expire pending / expire accepted, never delete.
+      // (d) Revocations first (B-07): expire pending / expire accepted, never delete. One whose
+      //     note is not here yet is remembered, and wins when the note arrives.
       for (const revokedHash of parseStringArray(env.revokes_json)) {
         if (applyRevocation(db, revokedHash, nowEpoch)) result.revoked += 1;
+        else if (!pendingExists(db, revokedHash)) markProcessed(revokedHash);
       }
+      if (result.revoked > 0) releaseEnvelopes(db);
 
       // (e) Records → PENDING. The re-slugged label is the OPERATOR's, never the wire's.
       const originLabel = deriveRepoLabel(entry.label);
+      const fresh: SharedMemoryRecord[] = [];
       for (const rec of parseRecords(env.records_json)) {
         if (!isWellFormedRecord(rec)) {
           result.dropped += 1;
@@ -195,25 +239,17 @@ export async function importSharedMemories(
           drop(db, 'record_hash_mismatch', { origin: originRepoId });
           continue;
         }
-        // Idempotency: a pending row (any state) already exists for this hash.
-        if (pendingExists(db, rec.record_hash)) {
+        // Idempotency: a pending row (any state) already exists for this hash, or it was withdrawn.
+        if (pendingExists(db, rec.record_hash) || (remembers && isProcessed(db, originRepoId, rec.record_hash))) {
           result.skipped += 1;
           continue;
         }
-        insertPending(db, rec, env, originRepoId, originLabel, nowEpoch);
-        result.imported += 1;
-        writeSharedAudit(db, 'shared_memory_imported', `pending from ${originLabel}`, {
-          record_hash: rec.record_hash,
-          origin_repo_id: originRepoId,
-        });
+        fresh.push(rec);
       }
-    }
-
-    // Advance the cursor monotonically (H2).
-    if (maxSeq > since) setMemoryMeta(db, cursorKey, String(maxSeq));
-  }
-
-  return result;
+      if (fresh.length > 0) result.imported = insertPending(db, fresh, env, originRepoId, originLabel, nowEpoch);
+      return result;
+    })
+    .immediate();
 }
 
 // ============================================================================
@@ -265,28 +301,11 @@ export function acceptSharedMemory(
 
   // --- all refusals below precede any mutation ---
 
-  // (1) Re-parse and RE-VERIFY the retained envelope bytes (D2).
-  let env: SharedMemoryEnvelope;
-  try {
-    env = JSON.parse(row.envelope_raw) as SharedMemoryEnvelope;
-  } catch {
-    return refuse(db, recordHash, 'envelope_unparseable');
-  }
-  const pinned = getSharedPin(db, row.origin_repo_id);
-  if (!pinned) return refuse(db, recordHash, 'no_pin');
-  const verdict = verifyLocalShareEnvelope(env, pinned, home);
-  if (verdict.kind !== 'valid') return refuse(db, recordHash, `reverify_${verdict.kind}`);
-  // Re-assert the signed-key-set too — accept must not verify weaker than import did
-  // (a load-bearing field left out of `_signature_payload_keys` is UNSIGNED).
-  if (!hasSignedLoadBearingKeys(env)) return refuse(db, recordHash, 'unsigned_field');
-
+  // (1) RE-VERIFY the retained envelope bytes (D2), in readKeptEnvelope.
   // (2) The record MUST be a member of the SIGNED records, and its content must hash
   //     to record_hash (a stored record_json is never trusted over the signed bytes).
-  const signed = parseRecords(env.records_json).find((r) => r.record_hash === recordHash);
-  if (!signed) return refuse(db, recordHash, 'not_in_signed_records');
-  if (hashSharedMemoryRecord(stripHash(signed)) !== recordHash) {
-    return refuse(db, recordHash, 'record_hash_mismatch');
-  }
+  const signed = signedRecord(readKeptEnvelope(db, row.envelope_raw, row.origin_repo_id, home), recordHash);
+  if (typeof signed === 'string') return refuse(db, recordHash, signed);
 
   // (3) Type re-validated against the CHECK vocabulary — refuse, never coerce (M3).
   if (!ACCEPTED_OBSERVATION_TYPES.has(signed.type)) {
@@ -370,6 +389,9 @@ export function purgeSharedMemories(db: Database.Database, opts: SyncOpts = {}):
         WHERE origin LIKE 'repo:%' AND expired_at IS NULL`,
     )
     .run(iso, iso, nowEpoch, nowEpoch).changes;
+  // Every accepted note is retired now, so none needs its envelope.
+  db.prepare(`UPDATE shared_memory_pending SET envelope_raw = '' WHERE accepted_at_epoch IS NOT NULL AND envelope_raw <> ''`).run();
+  releaseEnvelopes(db);
   if (pending + accepted > 0) {
     writeSharedAudit(db, 'shared_memory_revoked', 'purge --shared', { pending, accepted, purge: true }, 'human');
   }
@@ -386,6 +408,7 @@ export function refuseSharedMemory(db: Database.Database, recordHash: string, op
     nowEpoch,
     recordHash,
   );
+  releaseEnvelopes(db);
   writeSharedAudit(db, 'shared_memory_refused', `refused ${recordHash}`, { record_hash: recordHash }, 'human');
   return { ok: true };
 }
@@ -396,12 +419,26 @@ export function refuseSharedMemory(db: Database.Database, recordHash: string, op
 
 export interface PendingView {
   record_hash: string;
+  origin_repo_id: string;
   origin_repo_label: string;
   received_at_epoch: number;
   type: string;
   title: string; // sanitized
   detail: string; // sanitized
   signature_valid: boolean; // recomputed LIVE, never read from a stored claim
+  envelope_missing: boolean; // nothing is left to check the signature of
+}
+
+/** How many records await a decision; {@link listPendingSharedMemories} lists at most 500. */
+export function countPendingSharedMemories(db: Database.Database): number {
+  return (
+    db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM shared_memory_pending
+          WHERE accepted_at_epoch IS NULL AND refused_at_epoch IS NULL AND expired_at_epoch IS NULL`,
+      )
+      .get() as { n: number }
+  ).n;
 }
 
 /** List pending (un-accepted, un-refused, un-expired) records, sanitized + live-verified. */
@@ -424,26 +461,32 @@ export function listPendingSharedMemories(db: Database.Database, opts: SyncOpts 
       received_at_epoch: number;
     }>;
 
+  // Rows of one envelope refer to the same kept bytes, so each envelope is verified once.
+  const read = new Map<string, KeptEnvelope>();
+
   const out: PendingView[] = [];
   for (const r of rows) {
+    const key = `${r.origin_repo_id}:${r.envelope_raw}`;
+    const kept = read.get(key) ?? readKeptEnvelope(db, r.envelope_raw, r.origin_repo_id, home);
+    read.set(key, kept);
+    // What `accept` would take, so that the two agree; only without it, the stored copy.
+    const signed = signedRecord(kept, r.record_hash);
     let rec: SharedMemoryRecord | null = null;
-    let valid = false;
     try {
-      rec = JSON.parse(r.record_json) as SharedMemoryRecord;
-      const env = JSON.parse(r.envelope_raw) as SharedMemoryEnvelope;
-      const pinned = getSharedPin(db, r.origin_repo_id);
-      valid = !!pinned && verifyLocalShareEnvelope(env, pinned, home).kind === 'valid';
+      rec = typeof signed === 'string' ? (JSON.parse(r.record_json) as SharedMemoryRecord) : signed;
     } catch {
-      /* leave valid=false / rec=null */
+      /* leave rec=null */
     }
     out.push({
       record_hash: r.record_hash,
+      origin_repo_id: r.origin_repo_id,
       origin_repo_label: deriveRepoLabel(r.origin_repo_label),
       received_at_epoch: r.received_at_epoch,
       type: rec?.type ?? 'unknown',
       title: sanitizeCrossRepoTitle(rec?.title ?? ''),
       detail: sanitizeCrossRepoBody(rec?.detail ?? ''),
-      signature_valid: valid,
+      signature_valid: typeof signed !== 'string',
+      envelope_missing: signed === 'envelope_missing',
     });
   }
   return out;
@@ -492,20 +535,6 @@ function parseRecords(json: string): SharedMemoryRecord[] {
   }
 }
 
-function isWellFormedRecord(r: unknown): r is SharedMemoryRecord {
-  if (!r || typeof r !== 'object') return false;
-  const o = r as Record<string, unknown>;
-  return (
-    typeof o.record_hash === 'string' &&
-    typeof o.type === 'string' &&
-    typeof o.title === 'string' &&
-    typeof o.detail === 'string' &&
-    typeof o.importance === 'number' &&
-    typeof o.created_at_epoch === 'number' &&
-    (o.superseded_by_hash === null || typeof o.superseded_by_hash === 'string')
-  );
-}
-
 function stripHash(r: SharedMemoryRecord): Omit<SharedMemoryRecord, 'record_hash'> {
   return {
     type: r.type,
@@ -538,19 +567,108 @@ function loadPending(db: Database.Database, recordHash: string): PendingRow | nu
   );
 }
 
+/**
+ * Land one envelope's new records as PENDING, with the envelope stored once and referred to by
+ * every row. One transaction: the envelope is never there without a row that needs it, which is
+ * what {@link releaseEnvelopes} deletes.
+ */
 function insertPending(
   db: Database.Database,
-  rec: SharedMemoryRecord,
+  recs: SharedMemoryRecord[],
   env: SharedMemoryEnvelope,
   originRepoId: string,
   originLabel: string,
   nowEpoch: number,
-): void {
-  db.prepare(
+): number {
+  const insert = db.prepare(
     `INSERT OR IGNORE INTO shared_memory_pending
        (record_hash, origin_repo_id, origin_repo_label, envelope_raw, record_json, received_at_epoch)
      VALUES (?, ?, ?, ?, ?, ?)`,
-  ).run(rec.record_hash, originRepoId, originLabel, JSON.stringify(env), JSON.stringify(rec), nowEpoch);
+  );
+  return db
+    .transaction((): number => {
+      let ref = JSON.stringify(env);
+      // A hook may run before the upgrade that adds the table: then each row keeps the envelope.
+      if (hasTable(db, 'shared_memory_envelopes')) {
+        const hash = envelopeContentHash(env);
+        db.prepare(`INSERT OR IGNORE INTO shared_memory_envelopes (hash, envelope) VALUES (?, ?)`).run(hash, ref);
+        ref = hash;
+      }
+      let inserted = 0;
+      for (const rec of recs) {
+        const r = insert.run(rec.record_hash, originRepoId, originLabel, ref, JSON.stringify(rec), nowEpoch);
+        if (r.changes === 0) continue; // the same record twice, or another session landed it
+        inserted += 1;
+        writeSharedAudit(db, 'shared_memory_imported', `pending from ${originLabel}`, {
+          record_hash: rec.record_hash,
+          origin_repo_id: originRepoId,
+        });
+      }
+      return inserted;
+    })
+    .immediate();
+}
+
+/** An error of either database engine, by its code: `SQLITE_…` or `ERR_SQLITE_ERROR`. */
+function isDatabaseError(err: unknown): boolean {
+  return /SQLITE/.test(String((err as { code?: unknown } | null)?.code));
+}
+
+function hasTable(db: Database.Database, name: string): boolean {
+  return !!db.prepare(`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?`).get(name);
+}
+
+function isProcessed(db: Database.Database, originRepoId: string, hash: string): boolean {
+  return !!db.prepare(`SELECT 1 FROM shared_memory_processed WHERE origin_repo_id = ? AND hash = ?`).get(originRepoId, hash);
+}
+
+/** The records of a kept envelope that verifies, by hash, or the reason it cannot be relied on. */
+type KeptEnvelope = Map<string, SharedMemoryRecord> | string;
+
+/** Re-verify the signed bytes behind a row's `envelope_raw`: a hash that refers to them, or the bytes themselves. */
+function readKeptEnvelope(db: Database.Database, ref: string, originRepoId: string, home: string): KeptEnvelope {
+  let raw: string | undefined = ref;
+  if (/^[0-9a-f]{64}$/.test(ref)) {
+    raw = (db.prepare(`SELECT envelope FROM shared_memory_envelopes WHERE hash = ?`).get(ref) as { envelope: string } | undefined)?.envelope;
+  }
+  if (!raw) return 'envelope_missing';
+  let env: SharedMemoryEnvelope;
+  try {
+    env = JSON.parse(raw) as SharedMemoryEnvelope;
+  } catch {
+    return 'envelope_unparseable';
+  }
+  const pinned = getSharedPin(db, originRepoId);
+  if (!pinned) return 'no_pin';
+  const verdict = verifyLocalShareEnvelope(env, pinned, home);
+  if (verdict.kind !== 'valid') return `reverify_${verdict.kind}`;
+  // Re-assert the signed-key-set too — accept must not verify weaker than import did
+  // (a load-bearing field left out of `_signature_payload_keys` is UNSIGNED).
+  if (!hasSignedLoadBearingKeys(env)) return 'unsigned_field';
+  return new Map(parseRecords(env.records_json).filter(isWellFormedRecord).map((r) => [r.record_hash, r]));
+}
+
+/** The signed record with this hash, or the reason there is none. */
+function signedRecord(kept: KeptEnvelope, recordHash: string): SharedMemoryRecord | string {
+  if (typeof kept === 'string') return kept;
+  const signed = kept.get(recordHash);
+  if (!signed) return 'not_in_signed_records';
+  return hashSharedMemoryRecord(stripHash(signed)) === recordHash ? signed : 'record_hash_mismatch';
+}
+
+/** Let go of every envelope that no waiting or accepted note needs any more. */
+function releaseEnvelopes(db: Database.Database): void {
+  db.transaction(() => {
+    db.prepare(
+      `UPDATE shared_memory_pending SET envelope_raw = ''
+        WHERE (refused_at_epoch IS NOT NULL OR expired_at_epoch IS NOT NULL) AND envelope_raw <> ''`,
+    ).run();
+    if (!hasTable(db, 'shared_memory_envelopes')) return;
+    db.prepare(
+      `DELETE FROM shared_memory_envelopes
+        WHERE hash NOT IN (SELECT envelope_raw FROM shared_memory_pending WHERE length(envelope_raw) = 64)`,
+    ).run();
+  }).immediate();
 }
 
 /**
@@ -594,6 +712,14 @@ function applyRevocation(db: Database.Database, recordHash: string, nowEpoch: nu
 function drop(db: Database.Database, reason: string, meta: Record<string, unknown>): void {
   recordTelemetry(db, 'shared_memory_dropped', { reason, ...meta });
   writeSharedAudit(db, 'shared_memory_dropped', `dropped: ${reason}`, { reason, ...meta });
+}
+
+/** The same, once per envelope and reason: one that is read again every session is reported once. */
+function dropOnce(db: Database.Database, reason: string, meta: Record<string, unknown>): void {
+  const before = db
+    .prepare(`SELECT 1 FROM audit_log WHERE event_type = 'shared_memory_dropped' AND metadata = ? LIMIT 1`)
+    .get(JSON.stringify({ reason, ...meta }));
+  if (!before) drop(db, reason, meta);
 }
 
 function refuse(db: Database.Database, recordHash: string, reason: string): AcceptResult {

@@ -88,13 +88,13 @@ describe('Slice 5 C-06 — cross-repo E2E over two synthetic repos', () => {
 
     // 3. Tamper the retained bytes -> accept REFUSES -> zero mutation.
     const hash = (dbB.prepare(`SELECT record_hash FROM shared_memory_pending LIMIT 1`).get() as { record_hash: string }).record_hash;
-    const raw = (dbB.prepare(`SELECT envelope_raw FROM shared_memory_pending WHERE record_hash=?`).get(hash) as { envelope_raw: string }).envelope_raw;
-    dbB.prepare(`UPDATE shared_memory_pending SET envelope_raw=? WHERE record_hash=?`).run(raw.replace('printf', 'PRINTF'), hash);
+    const raw = (dbB.prepare(`SELECT envelope FROM shared_memory_envelopes`).get() as { envelope: string }).envelope;
+    dbB.prepare(`UPDATE shared_memory_envelopes SET envelope=?`).run(raw.replace('printf', 'PRINTF'));
     expect(acceptSharedMemory(dbB, hash, { home, nowEpoch: NOW }).ok).toBe(false);
     expect((dbB.prepare(`SELECT COUNT(*) n FROM observations`).get() as { n: number }).n).toBe(0);
 
     // 4. Untamper -> accept -> origin='repo:...' -> recall fenced + labelled.
-    dbB.prepare(`UPDATE shared_memory_pending SET envelope_raw=? WHERE record_hash=?`).run(raw, hash);
+    dbB.prepare(`UPDATE shared_memory_envelopes SET envelope=?`).run(raw);
     const acc = acceptSharedMemory(dbB, hash, { home, nowEpoch: NOW + 5 });
     expect(acc.ok).toBe(true);
     const obs = dbB.prepare(`SELECT origin FROM observations WHERE id=?`).get(acc.observationId) as { origin: string };

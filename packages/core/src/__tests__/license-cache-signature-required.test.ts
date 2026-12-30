@@ -64,6 +64,7 @@ vi.mock('../memory-db.ts', async () => {
 })
 
 import { initMemorySchema } from '../memory-db.ts'
+import { getConfig } from '../config.ts'
 import { validateLicense, _resetCachedTier } from '../license.ts'
 
 function keyHash(apiKey: string): string {
@@ -156,6 +157,27 @@ describe('P-M-023 license_cache signature gate', () => {
     )
     const info = await validateLicense('apikey-4')
     expect(info.tier).toBe('free')
+  })
+
+  it('a payload whose signed fields cannot be sorted → free tier, from the cache and from the server', async () => {
+    delete process.env.MASSU_REQUIRE_SIGNED_LICENSE
+    const payload = {
+      valid: true, plan: 'cloud_enterprise', tier: 'enterprise', validUntil: '2099-01-01', features: ['all'],
+      _signature: Buffer.alloc(64, 0).toString('base64'), _signature_alg: 'ed25519',
+      _signature_payload_keys: [{ toString: 1, valueOf: 1 }, 'plan'],
+    }
+    insertRow(testDb, 'apikey-6', 'enterprise', '2099-01-01', JSON.stringify(payload))
+    expect((await validateLicense('apikey-6')).tier).toBe('free')
+
+    vi.mocked(getConfig).mockReturnValue({ ...getConfig(), cloud: { endpoint: 'https://cloud.test' } } as ReturnType<typeof getConfig>)
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => payload })))
+    try {
+      expect(await validateLicense('apikey-7')).toMatchObject({ tier: 'free', outcome: 'network_error' })
+      expect(fetch).toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+      vi.mocked(getConfig).mockReset()
+    }
   })
 
   it('transition mode (explicit opt-out) tolerates unsigned rows without throwing', async () => {

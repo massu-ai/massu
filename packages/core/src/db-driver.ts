@@ -36,6 +36,7 @@ import { createRequire } from 'module';
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, fsyncSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
+import { pathToFileURL } from 'url';
 import type Database from 'better-sqlite3';
 import {
   openDatabase as openBetterSqlite3Native,
@@ -345,6 +346,15 @@ export function openDatabase(dbPath: string, opts: OpenDatabaseOptions = {}): Ma
     : openNodeSqlite(dbPath, opts);
   createNewDatabasesIncremental(db, opts);
   return db;
+}
+
+/**
+ * Open a file that nobody writes, such as a backup, without creating anything beside it: SQLite's
+ * `immutable` mode. A plain read-only open of a file in WAL mode adds a `-wal` and a `-shm`.
+ * Always uses node:sqlite, because better-sqlite3 does not take SQLite's URI file names.
+ */
+export function openDatabaseImmutable(dbPath: string): MassuDatabase {
+  return openNodeSqlite(`${pathToFileURL(dbPath).href}?immutable=1`, { readonly: true });
 }
 
 /**

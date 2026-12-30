@@ -217,6 +217,39 @@ check "corrupt DB is NOT OK"                "$([ "$(verdict "$COR_OUT")" != "OK"
 check "corrupt DB output differs from its own pre-plant run" \
       "$([ "$COR_OUT" != "$PRE_CORRUPT" ] && echo yes || echo no)"
 
+# ---------- 6b. Damaged, but still opens — the only path that gives advice --- #
+# Case 6 breaks the header, so integrity_check itself throws and the hook says UNCHECKABLE. Here
+# one index entry no longer matches its row: the file opens and integrity_check names it.
+# The advice must never name a restore command: the newest backup may belong to another
+# project of the same name, and a session that follows the advice would load it.
+printf -- '\n--- 6b. damaged index: the advice must not name a restore command ---\n'
+S7="$SANDBOX/damaged-index"
+mkdir -p "$S7"
+build_sandbox "$S7" >/dev/null
+node -e '
+  const { DatabaseSync } = require("node:sqlite");
+  const fs = require("fs");
+  const f = process.argv[1];
+  const db = new DatabaseSync(f);
+  db.exec("PRAGMA journal_mode=DELETE; CREATE TABLE plant (x TEXT); CREATE INDEX plant_i ON plant (x);");
+  db.exec("INSERT INTO plant WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<50) SELECT char(114,111,119)||i FROM c");
+  const page = db.prepare("SELECT rootpage p FROM sqlite_master WHERE name = ?").get("plant_i").p;
+  const size = Object.values(db.prepare("PRAGMA page_size").get())[0];
+  db.close();
+  const bytes = fs.readFileSync(f);
+  const at = bytes.indexOf("row7", (page - 1) * size);
+  if (at < 0) throw new Error("plant not found in the index page");
+  bytes.write("rowX", at);
+  fs.writeFileSync(f, bytes);
+' "$S7/.massu/memory.db"
+DMG_OUT="$(CLAUDE_PROJECT_DIR="$S7" bash "$HOOK" </dev/null 2>&1)"
+check "damaged index reaches the integrity_check advice" \
+      "$(printf '%s' "$DMG_OUT" | grep -q 'PRAGMA integrity_check FAILED' && echo yes || echo no)"
+check "advice says to stop and ask" \
+      "$(printf '%s' "$DMG_OUT" | grep -q 'STOP and ask the operator' && echo yes || echo no)"
+check "advice names no restore command" \
+      "$([ -n "$DMG_OUT" ] && ! printf '%s' "$DMG_OUT" | grep -qE 'massu (db|memory) restore' && echo yes || echo no)"
+
 # ---------- 7. Injection violation ---------------------------------------- #
 printf -- '\n--- 7. planted injection pattern in MEMORY.md ---\n'
 S6="$SANDBOX/injection"

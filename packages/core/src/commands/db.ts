@@ -15,8 +15,11 @@ import { basename } from 'path';
 import {
   backupDb,
   listDbBackups,
+  listOlderDbBackups,
+  listSameNameFolders,
   restoreDb,
   DbBackupError,
+  olderBackupDir,
   projectBackupDir,
   DEFAULT_RETENTION,
 } from '../db-backup.ts';
@@ -46,6 +49,44 @@ function allStores(): Array<{ name: string; path: string }> {
   ];
 }
 
+const utc = (ms: number): string => `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+
+/** Backups that are not this project's own, or may not be. '' when there are none. */
+function otherBackupsText(root: string): string {
+  return olderBackupsText(root) + sameNameText(root);
+}
+
+function sameNameText(root: string): string {
+  const folders = listSameNameFolders(root);
+  if (folders.length === 0) return '';
+  const rows = folders.map((f) => {
+    const whose = f.error ?? f.path ?? `${f.dir} does not say which project it is for`;
+    const newest = f.backups[0] ? `, newest ${utc(f.backups[0].mtimeMs)}: ${f.backups[0].path}` : '';
+    return `  ${whose}  (${f.backups.length} backup(s)${newest})\n`;
+  });
+  return (
+    `\nother projects with this name, or this one before it was moved:\n\n${rows.join('')}\n` +
+    `Restore one by its file name:  massu db restore "<file>"\n`
+  );
+}
+
+/** The backups that do not say which project they came from, or '' when there are none. */
+function olderBackupsText(root: string): string {
+  const older = listOlderDbBackups(root);
+  if (older.length === 0) return '';
+  const dir = olderBackupDir(root);
+  const rows = older.map((b) => {
+    const last = b.lastSession ? `, last ${b.lastSession.slice(0, 10)}` : '';
+    const holds = b.note ?? `${b.sessions} session(s)${last}`;
+    return `  ${b.db.padEnd(11)} ${human(b.bytes).padStart(9)}  ${utc(b.mtimeMs)}  ${basename(b.path)}  (${holds})\n`;
+  });
+  return (
+    `\nolder backups, project not certain, in ${dir}:\n\n${rows.join('')}\n` +
+    `Every project named ${basename(dir)} may have written these. Massu leaves them as they are.\n` +
+    `Restore one with:  massu db restore "${dir}/<file>"\n`
+  );
+}
+
 function usage(): void {
   process.stdout.write(
     `massu db — backup and restore Massu's databases\n\n` +
@@ -55,8 +96,11 @@ function usage(): void {
       `  massu db list              show the snapshots you have\n` +
       `  massu db restore <file>    restore a database from a snapshot\n` +
       `  massu db restore --latest <store>   restore a store from its newest snapshot\n\n` +
-      `Snapshots live OUTSIDE your repo, at ~/.massu/db-backups/<project>/,\n` +
-      `so they can never be committed, pushed, or wiped by a git clean.\n`,
+      `Snapshots live OUTSIDE your repo, at ~/.massu/db-backups/<project>-<id>/,\n` +
+      `so they can never be committed, pushed, or wiped by a git clean. The id comes from the\n` +
+      `project's full path, so a project you move or rename starts a new folder. The old folder\n` +
+      `stays: after a move, massu db list shows it; after a rename, it is still there under the\n` +
+      `old name.\n`,
   );
 }
 
@@ -131,11 +175,19 @@ export async function handleDbSubcommand(args: string[]): Promise<CliResult> {
 
   // ---- list ----
   if (sub === 'list') {
-    const backups = listDbBackups(root);
+    let backups: ReturnType<typeof listDbBackups>;
+    try {
+      backups = listDbBackups(root);
+    } catch (err) {
+      process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+      process.stdout.write(otherBackupsText(root));
+      return { exitCode: 1 };
+    }
     if (backups.length === 0) {
       process.stdout.write(
         `No snapshots yet.\n\nRun:  massu db backup\n` +
-          `(Massu also snapshots automatically before it changes a database's schema.)\n`,
+          `(Massu also snapshots automatically before it changes a database's schema.)\n` +
+          otherBackupsText(root),
       );
       return { exitCode: 0 };
     }
@@ -148,7 +200,7 @@ export async function handleDbSubcommand(args: string[]): Promise<CliResult> {
         `  ${b.db.padEnd(11)} ${human(b.bytes).padStart(9)}  ${when.padStart(9)}  ${basename(b.path)}\n`,
       );
     }
-    process.stdout.write(`\nRestore with:  massu db restore --latest memory\n`);
+    process.stdout.write(`\nRestore with:  massu db restore --latest memory\n${otherBackupsText(root)}`);
     return { exitCode: 0 };
   }
 
@@ -168,9 +220,17 @@ export async function handleDbSubcommand(args: string[]): Promise<CliResult> {
         process.stderr.write(`Unknown store "${store}". Known: ${allStores().map((s) => s.name).join(', ')}\n`);
         return { exitCode: 1 };
       }
-      const newest = listDbBackups(root).filter((b) => b.db === basename(found.path, '.db'))[0];
+      let newest: ReturnType<typeof listDbBackups>[number] | undefined;
+      try {
+        newest = listDbBackups(root).find((b) => b.db === basename(found.path, '.db'));
+      } catch (err) {
+        process.stderr.write(`RESTORE FAILED: ${err instanceof Error ? err.message : String(err)}\n`);
+        return { exitCode: 1 };
+      }
       if (!newest) {
-        process.stderr.write(`No snapshot found for "${store}". Run: massu db backup\n`);
+        process.stderr.write(
+          `This project has no snapshot of "${store}", so nothing was restored.\n${otherBackupsText(root)}`,
+        );
         return { exitCode: 1 };
       }
       backupPath = newest.path;
@@ -181,8 +241,8 @@ export async function handleDbSubcommand(args: string[]): Promise<CliResult> {
         usage();
         return { exitCode: 1 };
       }
-      // Infer the target store from the snapshot's filename.
-      const dbName = basename(backupPath).replace(/-\d{4}-\d{2}-\d{2}T.*$/, '');
+      // Infer the target store from the snapshot's filename, or from that of a file a restore replaced.
+      const dbName = basename(backupPath).replace(/(\.corrupt)?-\d{4}-\d{2}-\d{2}T.*$/, '');
       const found = allStores().find((s) => basename(s.path, '.db') === dbName);
       if (!found) {
         process.stderr.write(`Cannot tell which database "${basename(backupPath)}" belongs to.\n`);
@@ -193,7 +253,7 @@ export async function handleDbSubcommand(args: string[]): Promise<CliResult> {
 
     try {
       const before = existsSync(target) ? statSync(target).size : 0;
-      const res = restoreDb(backupPath, target);
+      const res = restoreDb(backupPath, target, Date.now(), undefined, root);
       process.stdout.write(
         `Restored ${basename(target)}\n` +
           `  from : ${res.restoredFrom}\n` +

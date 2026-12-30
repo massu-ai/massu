@@ -126,10 +126,6 @@ team:
   expertise_weights:
     session: 20        # Points per session touching a module
     observation: 10    # Points per meaningful observation
-  privacy:
-    share_file_paths: true
-    share_code_snippets: false
-    share_observations: true
 
 # Regression detection settings
 regression:
@@ -148,4 +144,4 @@ regression:
 - Expertise scores use logarithmic scaling, so depth of experience matters more than volume
 - Run `massu_team_conflicts` at the start of each day to catch overlapping work early
 - Health thresholds are configurable -- lower them for less critical projects
-- The `team.privacy` settings have no effect yet; to stop uploads, set `cloud.sync.memory: false`
+- To keep sessions, observations and rules from being uploaded, set `cloud.sync.memory: false`

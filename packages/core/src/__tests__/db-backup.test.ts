@@ -15,17 +15,22 @@
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import Database from 'better-sqlite3';
-import { mkdtempSync, mkdirSync, readdirSync, utimesSync, rmSync, existsSync, writeFileSync, openSync, writeSync, closeSync } from 'fs';
+import {
+  mkdtempSync, mkdirSync, readdirSync, readFileSync, utimesSync, rmSync, existsSync, writeFileSync, openSync, writeSync,
+  closeSync, copyFileSync, renameSync, statSync, symlinkSync,
+} from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
-import { spawn } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { once } from 'events';
 import {
   backupDb,
   restoreDb,
   listDbBackups,
+  listOlderDbBackups,
   hasFreshDbBackup,
   pruneDbBackups,
+  sweepInterruptedBackups,
   backupBeforeSchemaChange,
   projectBackupDir,
   withDbBackupLock,
@@ -34,6 +39,8 @@ import {
   DEFAULT_RETENTION,
   backupStamp,
 } from '../db-backup.ts';
+import { handleDbSubcommand } from '../commands/db.ts';
+import { resetConfig } from '../config.ts';
 
 let home: string;
 let projectRoot: string;
@@ -183,7 +190,7 @@ describe('db-backup', () => {
       utimesSync(join(dir, name), at, at);
     }
     const files = () =>
-      readdirSync(projectBackupDir(projectRoot, home)).filter((f) => !f.startsWith('.')).sort();
+      readdirSync(projectBackupDir(projectRoot, home)).filter((f) => !f.startsWith('.') && f !== 'project.json').sort();
 
     it('an unfinished copy is not listed as a backup, and the next run removes it at once', () => {
       leave('memory-2026-11-10T22-06-13-212Z.db.partial', Buffer.alloc(4096), 0);
@@ -272,5 +279,316 @@ describe('db-backup', () => {
   it('in a test run, a backup with no explicit home goes to the folder the run owns', () => {
     const info = backupDb(projectRoot, dbPath);
     expect(info.path.startsWith(process.env.MASSU_DB_BACKUPS_DIR!)).toBe(true);
+  });
+});
+
+/** Every file below `dir` except locks, with its bytes and modification time. */
+function contents(dir: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const f of readdirSync(dir, { recursive: true }) as string[]) {
+    const st = statSync(join(dir, f));
+    if (st.isFile() && !f.endsWith('.lock')) out[f] = `${st.mtimeMs} ${readFileSync(join(dir, f)).toString('base64')}`;
+  }
+  return out;
+}
+
+describe('backups are kept per project', () => {
+  let one: string;
+  let two: string;
+  const dbOf = (root: string) => join(root, '.massu', 'memory.db');
+  /** The folder every project called `app` shared before 2.8.1. */
+  const older = () => join(home, '.massu', 'db-backups', 'app');
+
+  beforeEach(() => {
+    one = join(projectRoot, 'one', 'app');
+    two = join(projectRoot, 'two', 'app');
+    for (const root of [one, two]) {
+      mkdirSync(join(root, '.massu'), { recursive: true });
+      makeDb(dbOf(root), 5);
+    }
+  });
+
+  /** A database with sessions, in WAL mode, as a file in the older folder. */
+  function olderBackup(stamp: string, sessions: string[]): string {
+    mkdirSync(older(), { recursive: true });
+    const path = join(older(), `memory-${stamp}.db`);
+    const db = new Database(path);
+    db.pragma('journal_mode = WAL');
+    db.exec('CREATE TABLE sessions (session_id TEXT, started_at TEXT)');
+    for (const at of sessions) db.prepare('INSERT INTO sessions VALUES (?, ?)').run(at, at);
+    db.close();
+    return path;
+  }
+
+  it('two projects with the same folder name do not share, prune or rely on each other\'s backups', () => {
+    const mine = backupDb(one, dbOf(one), Date.now(), home);
+    expect(hasFreshDbBackup(one, dbOf(one), Date.now(), home)).toBe(true);
+    expect(hasFreshDbBackup(two, dbOf(two), Date.now(), home)).toBe(false);
+    expect(listDbBackups(two, home)).toEqual([]); // what `--latest` picks from
+
+    for (let i = 1; i <= DEFAULT_RETENTION + 1; i++) backupDb(two, dbOf(two), Date.now() + i * 1000, home);
+    expect(listDbBackups(two, home)).toHaveLength(DEFAULT_RETENTION);
+    expect(listDbBackups(one, home).map((b) => b.path)).toEqual([mine.path]);
+  });
+
+  it('a project reached through a link has the same backups', () => {
+    const link = join(projectRoot, 'link');
+    symlinkSync(one, link, 'dir');
+    const info = backupDb(link, dbOf(link), Date.now(), home);
+    expect(listDbBackups(one, home).map((b) => b.path)).toEqual([info.path]);
+  });
+
+  it.each([
+    ['names another project', '{"path":"/somewhere/else"}'],
+    ['is not JSON', '{"path":'],
+    ['names no path', '{}'],
+  ])('when project.json %s, nothing is written, removed or restored', (_, content) => {
+    const good = join(home, 'memory-good.db');
+    makeDb(good, 7);
+    backupDb(one, dbOf(one), Date.now(), home);
+    const dir = projectBackupDir(one, home);
+    writeFileSync(join(dir, 'project.json'), content);
+    writeFileSync(join(dir, 'memory-2026-11-10T01-00-00-000Z.db.partial'), 'unfinished');
+    rmSync(join(dir, '.memory.lock'), { force: true });
+    const before = contents(dir);
+
+    expect(() => backupDb(one, dbOf(one), Date.now() + 1000, home)).toThrow(DbBackupError);
+    expect(() => pruneDbBackups(one, 'memory', 0, home)).toThrow(DbBackupError);
+    expect(() => sweepInterruptedBackups(one, 'memory', Date.now(), home)).toThrow(DbBackupError);
+    expect(() => hasFreshDbBackup(one, dbOf(one), Date.now(), home)).toThrow(DbBackupError);
+    expect(() => restoreDb(good, dbOf(one), Date.now(), home, one)).toThrow(DbBackupError);
+    expect(contents(dir)).toEqual(before);
+    expect(existsSync(join(dir, '.memory.lock'))).toBe(false);
+    expect(countRows(dbOf(one))).toBe(5);
+  });
+
+  it('leaves the older folder as it is, and does not count what is in it', () => {
+    for (let i = 0; i <= DEFAULT_RETENTION; i++) olderBackup(`2026-11-1${i}T00-00-00-000Z`, []);
+    writeFileSync(join(older(), 'memory-2026-11-10T01-00-00-000Z.db.partial'), 'unfinished');
+    const before = contents(older());
+    expect(hasFreshDbBackup(one, dbOf(one), Date.now(), home)).toBe(false);
+
+    const info = backupDb(one, dbOf(one), Date.now(), home);
+    pruneDbBackups(one, 'memory', 1, home);
+    expect(listDbBackups(one, home).map((b) => b.path)).toEqual([info.path]);
+    expect(contents(older())).toEqual(before);
+  });
+
+  it('describes each older backup, says when it cannot, and changes nothing by looking', () => {
+    olderBackup('2026-11-10T00-00-00-000Z', ['2026-11-08T10:00:00.000Z', '2026-11-09T10:00:00.000Z']);
+    makeDb(join(older(), 'knowledge-2026-11-10T00-00-00-000Z.db'), 1);
+    writeFileSync(join(older(), 'data-2026-11-10T00-00-00-000Z.db'), 'not a database');
+    const before = contents(older());
+
+    const found = Object.fromEntries(listOlderDbBackups(one, home).map((b) => [b.db, b]));
+    expect(found.memory).toMatchObject({ sessions: 2, lastSession: '2026-11-09T10:00:00.000Z' });
+    expect(found.knowledge.note).toBe('no sessions table');
+    expect(found.data.note).toMatch(/^cannot be read: /);
+    expect(contents(older())).toEqual(before);
+  });
+
+  it('a restore keeps the previous database where it is not taken for a backup', () => {
+    const path = olderBackup('2026-11-10T00-00-00-000Z', []);
+    const before = contents(older());
+    const { preservedOriginal } = restoreDb(path, dbOf(one), Date.now(), home, one);
+    expect(countRows(preservedOriginal!)).toBe(5);
+    expect(preservedOriginal!.startsWith(projectBackupDir(one, home))).toBe(true);
+    expect(listDbBackups(one, home)).toEqual([]);
+    expect(contents(older())).toEqual(before);
+  });
+
+  it('a restore keeps writes that are only in the -wal, and restoring the kept file brings them back', () => {
+    const live = dbOf(one);
+    const info = backupDb(one, live, Date.now(), home);
+    // Make the files while a connection is open, so the last row stays in the -wal.
+    const source = join(projectRoot, 'source.db');
+    makeDb(source, 5);
+    const db = new Database(source);
+    db.pragma('wal_autocheckpoint = 0');
+    db.prepare('INSERT INTO t (v) VALUES (?)').run('only in the -wal');
+    copyFileSync(source, live);
+    copyFileSync(`${source}-wal`, `${live}-wal`);
+    const alone = join(projectRoot, 'alone.db');
+    copyFileSync(source, alone);
+    db.close();
+    expect(countRows(alone)).toBe(5); // the main file does not have the row
+
+    const kept = restoreDb(info.path, live, Date.now(), home, one).preservedOriginal!;
+    expect(countRows(live)).toBe(5);
+    expect(listDbBackups(one, home).map((b) => b.path)).toEqual([info.path]);
+    pruneDbBackups(one, 'memory', 0, home);
+    const replaced = join(projectBackupDir(one, home), 'replaced');
+    const before = contents(replaced);
+    expect(Object.keys(before)).toHaveLength(2);
+
+    restoreDb(kept, live, Date.now() + 1000, home, one);
+    expect(countRows(live)).toBe(6);
+    expect(contents(replaced)).toMatchObject(before);
+    expect(readdirSync(replaced).filter((f) => f.startsWith('.'))).toEqual([]); // no copy left from the check
+  });
+
+  describe('the lock', () => {
+    /** Can another process take the lock file at `path` right now? */
+    function tryLock(path: string): string {
+      const take =
+        "const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync(process.argv[1]);" +
+        "try { db.exec('BEGIN IMMEDIATE'); process.stdout.write('free'); }" +
+        "catch (e) { process.stdout.write(e.message); }";
+      return spawnSync(process.execPath, ['-e', take, path], { encoding: 'utf-8' }).stdout;
+    }
+
+    it('keeps out this version and older ones, also when the older folder did not exist', () => {
+      expect(existsSync(older())).toBe(false);
+      const files = [join(projectBackupDir(one, home), '.memory.lock'), join(older(), '.memory.lock')];
+      withDbBackupLock(
+        one,
+        dbOf(one),
+        () => {
+          for (const f of files) expect(tryLock(f)).toMatch(/locked/);
+        },
+        home,
+      );
+      for (const f of files) expect(tryLock(f)).toBe('free');
+    });
+
+    it('is taken under the name of the link for a project opened through one, as older versions do', () => {
+      const link = join(projectRoot, 'link');
+      symlinkSync(one, link, 'dir');
+      const file = join(home, '.massu', 'db-backups', 'link', '.memory.lock');
+      withDbBackupLock(link, dbOf(link), () => expect(tryLock(file)).toMatch(/locked/), home);
+      expect(tryLock(file)).toBe('free');
+    });
+
+    it('is refused while an older version holds its own', async () => {
+      mkdirSync(older(), { recursive: true });
+      const hold =
+        "const { DatabaseSync } = require('node:sqlite');" +
+        "const db = new DatabaseSync(process.argv[1]); db.exec('BEGIN IMMEDIATE');" +
+        "process.stdout.write('held'); setInterval(() => {}, 1000);";
+      const other = spawn(process.execPath, ['-e', hold, join(older(), '.memory.lock')], {
+        stdio: ['ignore', 'pipe', 'inherit'],
+      });
+      const gone = once(other, 'exit');
+      vi.stubEnv('MASSU_DB_BUSY_TIMEOUT_MS', '0');
+      try {
+        const [said] = await Promise.race([once(other.stdout, 'data'), gone]);
+        expect(String(said)).toBe('held');
+        expect(() => backupDb(one, dbOf(one), Date.now(), home)).toThrow(DbBackupBusyError);
+        expect(listDbBackups(one, home)).toEqual([]);
+        // The refusal gave back the half it had taken.
+        expect(tryLock(join(projectBackupDir(one, home), '.memory.lock'))).toBe('free');
+      } finally {
+        vi.unstubAllEnvs();
+        other.kill('SIGKILL');
+        await gone;
+      }
+    });
+  });
+
+  describe('massu db', () => {
+    const cwd = process.cwd();
+    let output: string;
+
+    beforeEach(() => {
+      writeFileSync(
+        join(one, 'massu.config.yaml'),
+        'project:\n  name: app\nframework:\n  type: typescript\n  router: none\n  orm: none\n  ui: none\n' +
+          'paths:\n  source: src\ntoolPrefix: massu\ndomains: []\nrules: []\n',
+      );
+      vi.stubEnv('MASSU_DB_BACKUPS_DIR', join(home, '.massu', 'db-backups'));
+      process.chdir(one);
+      resetConfig();
+      output = '';
+      for (const stream of [process.stdout, process.stderr]) {
+        vi.spyOn(stream, 'write').mockImplementation((text) => {
+          output += String(text);
+          return true;
+        });
+      }
+    });
+    afterEach(() => {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      process.chdir(cwd);
+      resetConfig();
+    });
+
+    it('restore --latest with only older backups restores nothing and shows them', async () => {
+      const path = olderBackup('2026-11-10T00-00-00-000Z', ['2026-11-09T10:00:00.000Z']);
+      const before = readFileSync(dbOf(one));
+      expect((await handleDbSubcommand(['restore', '--latest', 'memory'])).exitCode).toBe(1);
+      expect(readFileSync(dbOf(one)).equals(before)).toBe(true);
+      expect(output).toContain('older backups, project not certain');
+      expect(output).toContain('memory-2026-11-10T00-00-00-000Z.db  (1 session(s), last 2026-11-09)');
+
+      // By its file name it can be restored, and that can be undone the same way.
+      expect((await handleDbSubcommand(['restore', path])).exitCode).toBe(0);
+      expect(() => countRows(dbOf(one))).toThrow(/no such table/);
+      const replaced = join(projectBackupDir(one), 'replaced');
+      expect((await handleDbSubcommand(['restore', join(replaced, readdirSync(replaced)[0])])).exitCode).toBe(0);
+      expect(countRows(dbOf(one))).toBe(5);
+    });
+
+    it('list keeps the project\'s own backups apart from the older ones', async () => {
+      olderBackup('2026-11-10T00-00-00-000Z', []);
+      const info = backupDb(one, dbOf(one));
+      expect((await handleDbSubcommand(['list'])).exitCode).toBe(0);
+      const [own, rest] = output.split('older backups, project not certain');
+      expect(own).toContain(info.path.slice(info.path.lastIndexOf('memory-')));
+      expect(own).not.toContain('memory-2026-11-10T00-00-00-000Z.db');
+      expect(rest).toContain('memory-2026-11-10T00-00-00-000Z.db');
+    });
+
+    const recordedPath = (root: string) =>
+      (JSON.parse(readFileSync(join(projectBackupDir(root), 'project.json'), 'utf-8')) as { path: string }).path;
+
+    it('after a move, list shows where the project was, and --latest does not use those backups', async () => {
+      const info = backupDb(one, dbOf(one));
+      const former = recordedPath(one);
+      const moved = join(projectRoot, 'three', 'app');
+      mkdirSync(join(projectRoot, 'three'));
+      renameSync(one, moved);
+      process.chdir(moved);
+      resetConfig();
+      const before = readFileSync(dbOf(moved));
+
+      expect((await handleDbSubcommand(['list'])).exitCode).toBe(0);
+      expect(output).toContain(`  ${former}  (1 backup(s), newest `);
+      expect(output).toContain(info.path);
+
+      output = '';
+      expect((await handleDbSubcommand(['restore', '--latest', 'memory'])).exitCode).toBe(1);
+      expect(output).toContain(`  ${former}  (1 backup(s), newest `);
+      expect(readFileSync(dbOf(moved)).equals(before)).toBe(true);
+    });
+
+    it('list shows another project of the same name with its own path, and no project of another name', async () => {
+      backupDb(two, dbOf(two));
+      const longer = join(projectRoot, 'app-two');
+      mkdirSync(join(longer, '.massu'), { recursive: true });
+      makeDb(dbOf(longer), 1);
+      backupDb(longer, dbOf(longer));
+
+      expect((await handleDbSubcommand(['list'])).exitCode).toBe(0);
+      expect(output).toContain(`  ${recordedPath(two)}  (1 backup(s), newest `);
+      expect(output).not.toContain(recordedPath(longer));
+    });
+
+    it('list says when another folder of the same name has an unreadable project.json', async () => {
+      const info = backupDb(two, dbOf(two));
+      const file = join(projectBackupDir(two), 'project.json');
+      writeFileSync(file, '{"path":');
+      expect((await handleDbSubcommand(['list'])).exitCode).toBe(0);
+      expect(output).toContain(`${file} cannot be read`);
+      expect(output).toContain(info.path);
+      expect(readFileSync(file, 'utf-8')).toBe('{"path":');
+    });
+
+    it('list says so when the backup folder belongs to another project', async () => {
+      backupDb(one, dbOf(one));
+      writeFileSync(join(projectBackupDir(one), 'project.json'), '{"path":"/somewhere/else"}');
+      expect((await handleDbSubcommand(['list'])).exitCode).toBe(1);
+      expect(output).toContain('belong to /somewhere/else');
+    });
   });
 });

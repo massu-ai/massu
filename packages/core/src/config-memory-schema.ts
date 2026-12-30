@@ -169,7 +169,8 @@ export const MemoryConfigSchema = z.object({
   // ⛔ BOTH switches default OFF, and OFF means NOTHING EXISTS — no registry, no
   // keys, no inbox, no behavioural difference. Two INDEPENDENT opt-ins:
   //   • enabled   — may this repo EXPORT its shareable decisions? (opt-in #1)
-  //   • subscribe — which repo LABELS may this repo IMPORT from? (opt-in #2)
+  //   • subscribe — which repo LABELS may this repo IMPORT from? (opt-in #2) A repo's id
+  //     works too, and is needed when two repos have the same label.
   // `subscribe: []` means import NOTHING. There is deliberately NO `subscribe: all`
   // — a repo you never named is a repo Massu never reads from.
   share: z.object({

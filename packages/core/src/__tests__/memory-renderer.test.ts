@@ -21,7 +21,7 @@ import {
 } from '../memory-renderer.ts';
 import { DEFAULT_MEMORY_FILES_CONFIG } from '../memory-files-config.ts';
 import { tombstone } from '../memory-tombstones.ts';
-import { corpusHashes, takeBackup } from '../memory-backup.ts';
+import { backupsRoot, corpusHashes, memoryBackupDir, takeBackup } from '../memory-backup.ts';
 import { BEGIN_SENTINEL, END_SENTINEL, readRegionLines } from '../memory-index-region.ts';
 
 let home: string;
@@ -100,7 +100,7 @@ describe('B-12 — renderEnabled defaults FALSE, and refusal costs ZERO side eff
     expect(corpusHashes(memoryDir)).toEqual(before);
     // Zero side effects: not even a backup or a render key was created.
     expect(existsSync(join(home, '.massu', 'render-key'))).toBe(false);
-    expect(existsSync(join(home, '.massu', 'memory-backups'))).toBe(false);
+    expect(existsSync(backupsRoot(home))).toBe(false);
   });
 });
 
@@ -200,7 +200,19 @@ describe('the happy path — Massu renders a memory and indexes it', () => {
     const c = candidate();
     seedObservation(c);
     renderMemoryFiles(db, [c], opts());
-    expect(existsSync(join(home, '.massu', 'memory-backups'))).toBe(true);
+    expect(existsSync(backupsRoot(home))).toBe(true);
+  });
+
+  it('writes nothing when the backup folder says it is not for this memory directory', () => {
+    const c = candidate();
+    seedObservation(c);
+    const before = corpusHashes(memoryDir);
+    const dir = memoryBackupDir(memoryDir, home);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'project.json'), '{"path":"/somewhere/else"}');
+
+    expect(renderMemoryFiles(db, [c], opts()).skippedReason).toBe('backup_failed');
+    expect(corpusHashes(memoryDir)).toEqual(before);
   });
 });
 

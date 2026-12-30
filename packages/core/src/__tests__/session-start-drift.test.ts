@@ -14,6 +14,7 @@ import { spawnSync } from 'child_process';
 import {
   cpSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   rmSync,
   writeFileSync,
@@ -63,6 +64,32 @@ function runHook(cwd: string, sessionId = 'test-session'): { stdout: string; std
   });
   return { stdout: r.stdout ?? '', stderr: r.stderr ?? '', code: r.status };
 }
+
+describe('session-start: a subscription that fits two projects', () => {
+  it('is announced by its label only, and is silent once an id is used', () => {
+    const dir = stageFixture('ts-nextjs');
+    const ids = ['11111111-2222-4333-8444-555555555555', '99999999-8888-4777-8666-555544443333'];
+    const repos = ids.map((repo_id, i) => ({
+      repo_id, label: 'Web app\u202e', pubkey_fingerprint: 'f', last_seen_path: `/work/${i}/web`, share_enabled: true,
+    }));
+    mkdirSync(resolve(dir, '.massu'), { recursive: true }); // runHook sets HOME to this folder
+    writeFileSync(resolve(dir, '.massu', 'repos.json'), JSON.stringify({ version: 1, repos }), 'utf-8');
+    const run = (subscribe: string[]): string => {
+      writeFileSync(
+        resolve(dir, 'massu.config.yaml'),
+        yamlStringify({ project: { name: 'x', root: 'auto' }, framework: { type: 'typescript' }, memory: { share: { subscribe } } }),
+        'utf-8',
+      );
+      return runHook(dir).stdout;
+    };
+    // This text reaches a model, so it carries the slugged label and nothing from the registry.
+    const ambiguous = run(['Web app\u202e']);
+    expect(ambiguous).toContain('massu memory review');
+    expect(ambiguous).toContain('web_app');
+    for (const absent of [...ids, '/work/', 'Web app', '\u202e']) expect(ambiguous).not.toContain(absent);
+    expect(run(ids)).not.toContain('massu memory review');
+  });
+});
 
 describe('session-start drift banner', () => {
   beforeAll(() => {

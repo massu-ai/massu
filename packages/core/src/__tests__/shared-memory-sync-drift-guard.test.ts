@@ -26,7 +26,7 @@ describe('Slice 5 B-03 — sync half is transport-agnostic', () => {
   });
 
   it('makes no global network call and no CommonJS require', () => {
-    // A bare `fetch(` NOT preceded by a dot/word char (so `transport.fetchSince(` is
+    // A bare `fetch(` NOT preceded by a dot/word char (so `transport.fetchNew(` is
     // allowed — it is a method on the INJECTED transport, not the global fetch).
     expect(src).not.toMatch(/(^|[^.\w])fetch\s*\(/);
     expect(src).not.toMatch(/\brequire\s*\(/);

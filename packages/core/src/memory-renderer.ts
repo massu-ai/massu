@@ -392,17 +392,15 @@ function renderLocked(
   }
 
   // ── GATE 10 (B-11) — a FRESH backup, taken only now that we know we will write ──
-  if (!hasFreshBackup(memoryDir, home)) {
-    try {
-      takeBackup(memoryDir, now, home);
-    } catch (err) {
-      // Cannot back up ⇒ REFUSE TO RENDER. Never block session start.
-      audit('memory_file_render_refused', {
-        reason: 'backup_failed',
-        error: err instanceof BackupError ? err.message : String(err),
-      });
-      return EMPTY('backup_failed', candidates.length);
-    }
+  try {
+    if (!hasFreshBackup(memoryDir, home)) takeBackup(memoryDir, now, home);
+  } catch (err) {
+    // Cannot back up ⇒ REFUSE TO RENDER. Never block session start.
+    audit('memory_file_render_refused', {
+      reason: 'backup_failed',
+      error: err instanceof BackupError ? err.message : String(err),
+    });
+    return EMPTY('backup_failed', candidates.length);
   }
 
   // ── GATE 11 (B-03) — the FULL snapshot/rollback harness ────────────────────────

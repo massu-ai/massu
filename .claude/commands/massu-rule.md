@@ -33,7 +33,7 @@ Auto-learning (rule-candidate **emission** + rule **promotion**) is a **Pro+** f
 At **Team** (and Enterprise), auto-learning becomes **shared**: a rule you promote propagates to your org's other seats as a *reviewable proposal* (your team learns as one). Two extra subcommands cover this:
 
 - **`pull`** fetches your org's team-shared promotions from the cloud, verifies the Ed25519 signature, and materializes each as a **local rule-candidate** — provenance-tagged, surfaced like any other candidate. It **never applies anything**; a human must `show` then `approve`. Free/Pro seats no-op (Pro auto-learning is local-only). `pull` also runs automatically at session end.
-- **`revoke <prompt_hash>`** lets the original publisher tombstone a team promotion; receiving seats drop the still-pending candidate (or, if already approved, get a one-time "consider reverting" notice — never an auto-revert).
+- **`revoke <prompt_hash>`** lets a rule's author, an owner or an admin tombstone a team promotion; receiving seats drop the still-pending candidate (or, if already approved, get a one-time "consider reverting" notice — never an auto-revert).
 
 Only **`corrections-md`** and **`claude-md-cr`** (non-executing memory / governance text) are shareable across seats by default. `approve` of a **team-origin** candidate additionally requires **Team tier + verified provenance** — enforced structurally inside `applyRuleCandidate()`.
 
@@ -133,9 +133,9 @@ Invokes `pullInstalledPackRules(db)` (`packages/core/src/rule-pack-sync.ts`) —
 
 Reports `{pulled, materialized, skipped, dropped_unverified}`. The sync module imports NO applier write function (the materialize-never-apply invariant, drift-guarded by pattern-scanner Check 36 + the bridge drift-guard test).
 
-### `revoke <prompt_hash>` (Team+, publisher-initiated)
+### `revoke <prompt_hash>` (Team+)
 
-Enqueues `enqueueTeamRevocation(db, prompt_hash)`; the session-end sync drains it into the `/sync` payload's `rule_revocations[]`. Only the original publisher (server-attested) may revoke. Receiving seats drop a still-pending candidate or get a one-time "consider reverting" notice for an already-applied rule — never an auto-revert.
+Enqueues `enqueueTeamRevocation(db, prompt_hash)`; the session-end sync drains it into the `/sync` payload's `rule_revocations[]`. Only the rule's author, an owner or an admin (server-attested) may revoke. Receiving seats drop a still-pending candidate or get a one-time "consider reverting" notice for an already-applied rule — never an auto-revert.
 
 ### `review <prompt_hash>` (Team+, hardened candidates only)
 

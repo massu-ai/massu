@@ -36,6 +36,8 @@ import { isPidAlive } from '../lib/pidLiveness.ts';
 import { recordHookFailure } from './lib/hook-failure-signal.ts';
 import { isDirectInvocation } from './lib/is-direct-invocation.ts';
 import { cloudSyncRefusalBanner } from '../cloud-sync.ts';
+import { resolveSubscriptions } from '../memory-repos-registry.ts';
+import { deriveRepoLabel, getRepoId } from '../memory-repo-identity.ts';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 
@@ -255,6 +257,22 @@ async function main(): Promise<void> {
         if (syncBanner) process.stdout.write(syncBanner);
       } catch {
         // Best-effort: a banner must never fail session start.
+      }
+
+      // A subscribed label that fits several projects brings in nothing until one is named by id.
+      // A model reads this: only the slugged label, never an id, a path or text from the registry.
+      try {
+        const subscribe = getConfig().memory?.share?.subscribe ?? [];
+        if (subscribe.length > 0) {
+          for (const u of resolveSubscriptions(subscribe, getRepoId(db)).unclear) {
+            process.stdout.write(
+              `\nmemory.share.subscribe: the label ${deriveRepoLabel(u.name)} fits more than one project, so its notes do not arrive. ` +
+                '`massu memory review` lists the choices.\n',
+            );
+          }
+        }
+      } catch {
+        // Best-effort: a notice must never fail session start.
       }
 
       // P5-002: warm the embedding model for this session's first prompt, detached and never

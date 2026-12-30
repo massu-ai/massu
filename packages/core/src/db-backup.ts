@@ -17,8 +17,9 @@
  * DESIGN — the four rules inherited from `memory-backup.ts` (B-11), which learned them
  * the hard way, plus one this incident adds:
  *
- *   1. OUTSIDE GIT. `~/.massu/db-backups/<project>/` — never inside the repo, so a
- *      backup can never be committed, pushed, or wiped by a `git clean`.
+ *   1. OUTSIDE GIT. `~/.massu/db-backups/<project>-<id>/` — never inside the repo, so a
+ *      backup can never be committed, pushed, or wiped by a `git clean`. One folder per
+ *      project path (`lib/backup-folder.ts`).
  *   2. BOUNDED. Retention caps growth; a 197 MB DB × unbounded snapshots fills a disk
  *      (this host hit 99.9% full once already).
  *   3. FRESH. "A backup exists" is satisfied forever by ONE backup taken years ago,
@@ -45,13 +46,20 @@
  */
 
 import type Database from 'better-sqlite3';
-import { openDatabase } from './db-driver.ts';
+import { openDatabase, openDatabaseImmutable } from './db-driver.ts';
 import {
   existsSync, mkdirSync, readdirSync, statSync, unlinkSync, copyFileSync, rmSync, renameSync,
   openSync, readSync, closeSync,
 } from 'fs';
-import { resolve, join, basename, dirname, isAbsolute } from 'path';
+import { resolve, join, basename, isAbsolute } from 'path';
 import { homedir } from 'os';
+import {
+  backupFolderLabel,
+  backupFolderName,
+  backupFolderProblem,
+  readBackupFolderOwner,
+  recordBackupFolderOwner,
+} from './lib/backup-folder.ts';
 
 /** Keep the last N backups per database. */
 export const DEFAULT_RETENTION = 5;
@@ -83,10 +91,34 @@ export function dbBackupsRoot(home?: string): string {
   return resolve(homeDir, '.massu', 'db-backups');
 }
 
-/** One namespace per project, so two repos never overwrite each other's snapshots. */
+/** One folder per project path, so two projects never share backups, whatever they are called. */
 export function projectBackupDir(projectRoot: string, home?: string): string {
-  const slug = basename(projectRoot).replace(/[^A-Za-z0-9._-]/g, '_') || 'project';
-  return join(dbBackupsRoot(home), slug);
+  return join(dbBackupsRoot(home), backupFolderName(projectRoot));
+}
+
+/**
+ * Where versions before 2.8.1 keep backups: a folder shared by every project of that name. Only
+ * listed, and restored from by file name. Nothing is written there except the lock. Links are not
+ * resolved, because those versions do not resolve them either.
+ */
+export function olderBackupDir(projectRoot: string, home?: string): string {
+  return join(dbBackupsRoot(home), backupFolderLabel(projectRoot));
+}
+
+/** @throws {DbBackupError} when the project's backup folder says it is another project's. */
+function requireOwnFolder(projectRoot: string, home?: string): string {
+  const dir = projectBackupDir(projectRoot, home);
+  const problem = backupFolderProblem(dir, projectRoot);
+  if (problem) throw new DbBackupError(problem);
+  return dir;
+}
+
+/** The project's backup folder, made and marked as its own if it is new. */
+function claimOwnFolder(projectRoot: string, home?: string): string {
+  const dir = requireOwnFolder(projectRoot, home);
+  mkdirSync(dir, { recursive: true });
+  recordBackupFolderOwner(dir, projectRoot);
+  return dir;
 }
 
 /** Sortable, filesystem-safe UTC stamp. */
@@ -95,8 +127,11 @@ export function backupStamp(nowMs: number): string {
 }
 
 export function listDbBackups(projectRoot: string, home?: string): DbBackupInfo[] {
-  const dir = projectBackupDir(projectRoot, home);
-  if (!existsSync(dir)) return [];
+  if (!existsSync(projectBackupDir(projectRoot, home))) return [];
+  return backupsIn(requireOwnFolder(projectRoot, home));
+}
+
+function backupsIn(dir: string): DbBackupInfo[] {
   const out: DbBackupInfo[] = [];
   for (const f of readdirSync(dir)) {
     if (!f.endsWith('.db')) continue;
@@ -107,6 +142,72 @@ export function listDbBackups(projectRoot: string, home?: string): DbBackupInfo[
     out.push({ db, path: p, bytes: st.size, mtimeMs: st.mtimeMs });
   }
   return out.sort((a, b) => b.mtimeMs - a.mtimeMs);
+}
+
+/** A backup from the shared folder, with what helps a person tell whose it is. */
+export interface OlderDbBackup extends DbBackupInfo {
+  sessions?: number;
+  lastSession?: string;
+  /** Why there is no session count. */
+  note?: string;
+}
+
+/** What is in the older, shared folder. Reads only. */
+export function listOlderDbBackups(projectRoot: string, home?: string): OlderDbBackup[] {
+  const dir = olderBackupDir(projectRoot, home);
+  if (!existsSync(dir)) return [];
+  return backupsIn(dir).map((b) => ({ ...b, ...readSessions(b.path) }));
+}
+
+/** Another folder of backups made for a project with this one's name. */
+export interface SameNameFolder {
+  dir: string;
+  /** The project path it was made for. */
+  path?: string;
+  /** Why that path, or the backups, cannot be read. */
+  error?: string;
+  backups: DbBackupInfo[];
+}
+
+/** Other projects with this project's name, and this project where it used to be. Reads only. */
+export function listSameNameFolders(projectRoot: string, home?: string): SameNameFolder[] {
+  const root = dbBackupsRoot(home);
+  if (!existsSync(root)) return [];
+  const own = backupFolderName(projectRoot);
+  const prefix = own.slice(0, -12);
+  return readdirSync(root, { withFileTypes: true })
+    .filter((e) => e.isDirectory() && e.name !== own && e.name.startsWith(prefix))
+    .filter((e) => /^[0-9a-f]{12}$/.test(e.name.slice(prefix.length)))
+    .map((e) => describeFolder(join(root, e.name)))
+    .filter((f) => f.path || f.error || f.backups.length > 0); // the lock alone is not a backup
+}
+
+function describeFolder(dir: string): SameNameFolder {
+  const owner = readBackupFolderOwner(dir);
+  try {
+    return { dir, ...owner, backups: backupsIn(dir) };
+  } catch (err) {
+    return { dir, error: (err as Error).message, ...owner, backups: [] };
+  }
+}
+
+function readSessions(path: string): Pick<OlderDbBackup, 'sessions' | 'lastSession' | 'note'> {
+  let db: Database.Database | null = null;
+  try {
+    db = openDatabaseImmutable(path);
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sessions'").get()) {
+      return { note: 'no sessions table' };
+    }
+    const row = db.prepare('SELECT COUNT(*) AS n, MAX(started_at) AS last FROM sessions').get() as {
+      n: number;
+      last: string | null;
+    };
+    return { sessions: row.n, lastSession: row.last ?? undefined };
+  } catch (err) {
+    return { note: `cannot be read: ${err instanceof Error ? err.message : String(err)}` };
+  } finally {
+    db?.close();
+  }
 }
 
 /**
@@ -132,10 +233,13 @@ export function hasFreshDbBackup(
   return true;
 }
 
-function integrityOk(dbPath: string): boolean {
+function integrityOk(
+  dbPath: string,
+  open: (path: string) => Database.Database = (path) => openDatabase(path, { readonly: true }),
+): boolean {
   let db: Database.Database | null = null;
   try {
-    db = openDatabase(dbPath, { readonly: true });
+    db = open(dbPath);
     const rows = db.pragma('integrity_check') as Array<{ integrity_check: string }>;
     return rows.length === 1 && rows[0].integrity_check === 'ok';
   } catch {
@@ -163,20 +267,29 @@ const heldLocks = new Set<string>();
  * The lock is a SQLite write lock on a small file, not a pid file: the operating system
  * releases it when the holder dies, so a killed process never leaves a stale lock to judge.
  *
+ * It is taken in the project's own folder and in the older, shared one, which is the only place
+ * versions before 2.8.1 look. That folder is made when missing: an older version that starts
+ * while this one is busy would make it itself and find it free.
+ *
  * @throws {DbBackupBusyError} without waiting for the holder to finish, when another process holds it.
  */
 export function withDbBackupLock<T>(projectRoot: string, dbPath: string, fn: () => T, home?: string): T {
   const dir = projectBackupDir(projectRoot, home);
-  const lockPath = join(dir, `.${basename(dbPath, '.db')}.lock`);
-  if (heldLocks.has(lockPath)) return fn();
-  mkdirSync(dir, { recursive: true });
-  const lock = takeLock(lockPath, dbPath);
-  heldLocks.add(lockPath);
+  const lockName = `.${basename(dbPath, '.db')}.lock`;
+  const held = join(dir, lockName);
+  if (heldLocks.has(held)) return fn();
+  requireOwnFolder(projectRoot, home);
+  const locks: Database.Database[] = [];
   try {
+    for (const folder of [dir, olderBackupDir(projectRoot, home)]) {
+      mkdirSync(folder, { recursive: true });
+      locks.push(takeLock(join(folder, lockName), dbPath));
+    }
+    heldLocks.add(held);
     return fn();
   } finally {
-    heldLocks.delete(lockPath);
-    lock.close(); // ends the transaction, which is the lock
+    heldLocks.delete(held);
+    for (const lock of locks) lock.close(); // ends the transaction, which is the lock
   }
 }
 
@@ -193,7 +306,7 @@ function takeLock(lockPath: string, dbPath: string): Database.Database {
     lock?.close();
     const message = err instanceof Error ? err.message : String(err);
     if (/locked|busy/i.test(message)) {
-      throw new DbBackupBusyError(`another process is already backing up or upgrading ${dbPath}`);
+      throw new DbBackupBusyError(`another process is already backing up or upgrading ${dbPath}, or a project with the same name`);
     }
     throw new DbBackupError(`cannot lock ${lockPath}: ${message}`);
   }
@@ -225,8 +338,8 @@ export function sweepInterruptedBackups(
   nowMs: number = Date.now(),
   home?: string,
 ): number {
-  const dir = projectBackupDir(projectRoot, home);
-  if (!existsSync(dir)) return 0;
+  if (!existsSync(projectBackupDir(projectRoot, home))) return 0;
+  const dir = requireOwnFolder(projectRoot, home);
   const files = new Set(readdirSync(dir));
   const stamped = /^(.+)-\d{4}-\d{2}-\d{2}T[\d-]+Z\.db(\.partial|\.partial-journal|-journal)?$/;
   let removed = 0;
@@ -272,7 +385,7 @@ export function backupDb(
 
 function writeBackup(projectRoot: string, dbPath: string, nowMs: number, home?: string): DbBackupInfo {
   const name = basename(dbPath, '.db');
-  const dest = join(projectBackupDir(projectRoot, home), `${name}-${backupStamp(nowMs)}.db`);
+  const dest = join(claimOwnFolder(projectRoot, home), `${name}-${backupStamp(nowMs)}.db`);
   const partial = `${dest}.partial`;
   sweepInterruptedBackups(projectRoot, name, nowMs, home);
 
@@ -341,13 +454,46 @@ export function pruneDbBackups(
   return removed;
 }
 
+/** The `-wal` beside a database file, which holds writes that are not in the file itself yet. */
+function walOf(dbPath: string): string | undefined {
+  const wal = `${dbPath}-wal`;
+  return existsSync(wal) && statSync(wal).size > 0 ? wal : undefined;
+}
+
+/**
+ * Copy a database byte for byte with its `-wal`, because it may be too damaged for SQLite to copy.
+ * The `-wal` goes first: writes moved from it into the file in between are then in both copies.
+ */
+function copyRaw(from: string, to: string): void {
+  const wal = walOf(from);
+  if (wal) copyFileSync(wal, `${to}-wal`);
+  copyFileSync(from, to);
+}
+
+/** A stale -wal or -shm beside another .db is corruption, so the three go together. */
+function removeDbFiles(dbPath: string): void {
+  for (const suffix of ['', '-wal', '-shm']) rmSync(`${dbPath}${suffix}`, { force: true });
+}
+
+/** Check a backup without writing beside it. With a `-wal` only a copy of the two can be checked. */
+function backupIntegrityOk(backupPath: string, scratchDir: () => string): boolean {
+  if (!walOf(backupPath)) return integrityOk(backupPath, openDatabaseImmutable);
+  const copy = join(scratchDir(), `.checking-${process.pid}.db`);
+  try {
+    copyRaw(backupPath, copy);
+    return integrityOk(copy);
+  } finally {
+    removeDbFiles(copy);
+  }
+}
+
 /**
  * Restore a database from a backup.
  *
  * THE RESTORE PATH IS A FIRST-CLASS DELIVERABLE. An untested restore is not a backup.
- * The corrupt original is preserved next to the target as `<db>.corrupt-<stamp>` —
- * never destroyed, because it is evidence, and because a restore that turns out to be
- * wrong must be reversible.
+ * The corrupt original is preserved in the project's backup folder, under `replaced/`, as
+ * `<db>.corrupt-<stamp>.db` with its `-wal` — never destroyed, because it is evidence, and because a restore
+ * that turns out to be wrong must be reversible.
  *
  * @throws {DbBackupError} if the backup is missing or fails integrity BEFORE we touch
  *   the live database. We verify the parachute before jumping.
@@ -357,13 +503,20 @@ export function restoreDb(
   dbPath: string,
   nowMs: number = Date.now(),
   home?: string,
+  projectRoot: string = process.cwd(),
 ): { restoredFrom: string; preservedOriginal: string | null } {
   if (!existsSync(backupPath)) {
     throw new DbBackupError(`backup not found: ${backupPath}`);
   }
+  // In a subfolder, because the folder itself is what gets listed as this project's backups.
+  const replacedDir = (): string => {
+    const dir = join(claimOwnFolder(projectRoot, home), 'replaced');
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  };
   // Verify the backup BEFORE we disturb the live file. Restoring a corrupt backup over
   // a corrupt database leaves you with nothing at all.
-  if (!integrityOk(backupPath)) {
+  if (!backupIntegrityOk(backupPath, replacedDir)) {
     throw new DbBackupError(
       `REFUSING TO RESTORE: the backup at ${backupPath} fails its own integrity check.`,
     );
@@ -377,18 +530,12 @@ export function restoreDb(
     // pre-flight ("working tree has uncommitted changes"). A recovery artifact belongs
     // where the backups live: outside the repo, where it can never be committed, pushed,
     // or picked up by a gate that reasonably expects a clean tree.
-    const dir = dirname(backupPath) || projectBackupDir(process.cwd(), home);
-    mkdirSync(dir, { recursive: true });
-    preserved = join(dir, `${basename(dbPath, '.db')}.corrupt-${backupStamp(nowMs)}.db`);
-    copyFileSync(dbPath, preserved);
+    preserved = join(replacedDir(), `${basename(dbPath, '.db')}.corrupt-${backupStamp(nowMs)}.db`);
+    copyRaw(dbPath, preserved);
   }
 
-  // Remove the sidecars too: a stale -wal/-shm against a restored .db is corruption.
-  for (const suffix of ['', '-wal', '-shm']) {
-    const p = `${dbPath}${suffix}`;
-    if (existsSync(p)) rmSync(p, { force: true });
-  }
-  copyFileSync(backupPath, dbPath);
+  removeDbFiles(dbPath);
+  copyRaw(backupPath, dbPath);
 
   if (!integrityOk(dbPath)) {
     throw new DbBackupError(

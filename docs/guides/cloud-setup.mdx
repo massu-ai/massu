@@ -76,7 +76,7 @@ npx massu doctor
 | Source files | No | Massu does not upload your files. Code inside a message, note or command is uploaded with it |
 | Credentials | Filtered, not guaranteed | Your Massu API key is sent to sign you in. Summaries, notes and rules that match known secret patterns are left out; others can get through |
 
-Every member of your organization can read the session records, summaries and observations.
+Every member of your organization can read the session records and the total numbers of observations. Only you and your organization's owner can read your session summaries and observations. On Team plans and up, the weekly insights, the weekly digest and the onboarding guide also use observations; the file paths and short excerpts in them are shown to the owner only.
 
 ## Step 5: Explore the Dashboard
 
@@ -93,7 +93,7 @@ Your Cloud dashboard provides:
 
 The massu cloud refused this project's uploads in a way that retrying cannot fix, and the banner shows the server's own reason. Common ones:
 
-- **HTTP 401**: the API key is invalid or revoked. Generate a new one from the dashboard.
+- **HTTP 401**: the API key is invalid or revoked, or its holder is no longer a member. Generate a new one from the dashboard.
 - **HTTP 403 "Sync not available for current plan status"**: the organisation's plan is not active or trialing. Check your plan on the billing page.
 
 While paused, massu sends and queues nothing, and your local memory keeps working. It checks again once a day and resumes on its own as soon as the account is allowed to sync. Uploads refused this way are not queued for later.

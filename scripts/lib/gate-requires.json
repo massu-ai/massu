@@ -201,9 +201,9 @@
   "provenance": {
     "_doc": "Written by scripts/ops/probe-gate-requires.sh. `requires` above is meaningless without it: an annotation set with no record of WHEN it was adjudicated, over HOW MANY gates, is a claim rather than a measurement. `unadjudicated` is reported by the drift-guard, never silently tolerated.",
     "probed": true,
-    "probed_at_head": "f180417ea8cffca5cc7f788ac99d60a652be5c19",
-    "probed_at_utc": "2026-12-15T21:12:49Z",
-    "registry_gates_at_probe": 491,
+    "probed_at_head": "7e67bcb49f8b559f4b2838356068ee9697105b78",
+    "probed_at_utc": "2026-12-28T21:17:16Z",
+    "registry_gates_at_probe": 492,
     "gates_probed": 1,
     "probe_version": 1,
     "requirements_selected": 7,
@@ -573,6 +573,7 @@
       "vitest-guard::packages/core/src/__tests__/shared-memory-e2e-5c.test.ts",
       "vitest-guard::packages/core/src/__tests__/shared-memory-envelope-drift-guard.test.ts",
       "vitest-guard::packages/core/src/__tests__/shared-memory-export-5b.test.ts",
+      "vitest-guard::packages/core/src/__tests__/shared-memory-processes.test.ts",
       "vitest-guard::packages/core/src/__tests__/shared-memory-recall-5c.test.ts",
       "vitest-guard::packages/core/src/__tests__/shared-memory-recall-drift-guard.test.ts",
       "vitest-guard::packages/core/src/__tests__/shared-memory-schema-5b.test.ts",
@@ -705,38 +706,38 @@
     "adjudicated_gate_ids_backfilled": "One-time backfill 2026-07-29: derived from the registry at probed_at_head 881861ab70449b21cfc729a8ad88768fc561f172, NOT from recorded per-gate verdicts — the probe did not record gate ids before the --gates change. It therefore asserts exactly what registry_gates_at_probe already asserted, no more. Subsequent runs record the measured set directly.",
     "requirement_adjudication": {
       "adapter-bundle-built": {
-        "probed_at_head": "f180417ea8cffca5cc7f788ac99d60a652be5c19",
-        "probed_at_utc": "2026-12-15T21:12:49Z",
+        "probed_at_head": "7e67bcb49f8b559f4b2838356068ee9697105b78",
+        "probed_at_utc": "2026-12-28T21:17:16Z",
         "extra_gate_ids": []
       },
       "adapters-built": {
-        "probed_at_head": "f180417ea8cffca5cc7f788ac99d60a652be5c19",
-        "probed_at_utc": "2026-12-15T21:12:49Z",
+        "probed_at_head": "7e67bcb49f8b559f4b2838356068ee9697105b78",
+        "probed_at_utc": "2026-12-28T21:17:16Z",
         "extra_gate_ids": []
       },
       "cli-built": {
-        "probed_at_head": "f180417ea8cffca5cc7f788ac99d60a652be5c19",
-        "probed_at_utc": "2026-12-15T21:12:49Z",
+        "probed_at_head": "7e67bcb49f8b559f4b2838356068ee9697105b78",
+        "probed_at_utc": "2026-12-28T21:17:16Z",
         "extra_gate_ids": []
       },
       "full-git-history": {
-        "probed_at_head": "f180417ea8cffca5cc7f788ac99d60a652be5c19",
-        "probed_at_utc": "2026-12-15T21:12:49Z",
+        "probed_at_head": "7e67bcb49f8b559f4b2838356068ee9697105b78",
+        "probed_at_utc": "2026-12-28T21:17:16Z",
         "extra_gate_ids": []
       },
       "hooks-built": {
-        "probed_at_head": "f180417ea8cffca5cc7f788ac99d60a652be5c19",
-        "probed_at_utc": "2026-12-15T21:12:49Z",
+        "probed_at_head": "7e67bcb49f8b559f4b2838356068ee9697105b78",
+        "probed_at_utc": "2026-12-28T21:17:16Z",
         "extra_gate_ids": []
       },
       "public-mirror-wired": {
-        "probed_at_head": "f180417ea8cffca5cc7f788ac99d60a652be5c19",
-        "probed_at_utc": "2026-12-15T21:12:49Z",
+        "probed_at_head": "7e67bcb49f8b559f4b2838356068ee9697105b78",
+        "probed_at_utc": "2026-12-28T21:17:16Z",
         "extra_gate_ids": []
       },
       "website-deps-installed": {
-        "probed_at_head": "f180417ea8cffca5cc7f788ac99d60a652be5c19",
-        "probed_at_utc": "2026-12-15T21:12:49Z",
+        "probed_at_head": "7e67bcb49f8b559f4b2838356068ee9697105b78",
+        "probed_at_utc": "2026-12-28T21:17:16Z",
         "extra_gate_ids": []
       }
     },

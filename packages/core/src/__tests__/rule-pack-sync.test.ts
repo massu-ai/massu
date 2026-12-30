@@ -276,6 +276,14 @@ describe('pullInstalledPackRules — drops', () => {
     expect(listCandidates()).toHaveLength(0);
   });
 
+  it('an envelope whose signed fields cannot be sorted is dropped', async () => {
+    const envelope = { ...envelopeFor(ORG, [pack()]), _signature_payload_keys: [{ toString: 1, valueOf: 1 }, 'a'] };
+    const res = await pullInstalledPackRules(db, { ...BASE, fetchImpl: fakeFetch(envelope), projectRoot });
+    expect(res.materialized).toBe(0);
+    expect(res.dropped_unverified).toBeGreaterThan(0);
+    expect(listCandidates()).toHaveLength(0);
+  });
+
   it('a wrong-org envelope is dropped', async () => {
     const res = await pullInstalledPackRules(db, { ...BASE, fetchImpl: fakeFetch(envelopeFor('org-OTHER', [pack()])), projectRoot });
     expect(res.materialized).toBe(0);

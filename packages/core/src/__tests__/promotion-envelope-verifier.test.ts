@@ -35,6 +35,8 @@ vi.mock('../security/promotion-pubkey.generated.ts', () => ({
 }));
 
 import { verifyPromotionEnvelope } from '../security/promotion-envelope-verifier.ts';
+import { verifyLicenseResponse } from '../security/license-response-verifier.ts';
+import { verifyGovernanceExportEnvelope } from '../security/governance-export-verifier.ts';
 
 /** Mirror the server's signEnvelope exactly (sorted non-underscore keys). */
 function signEnvelope(payload: Record<string, unknown>): Record<string, unknown> {
@@ -99,6 +101,18 @@ describe('promotion-envelope-verifier (PB-008)', () => {
     env._signature_pubkey_fingerprint = 'aa'.repeat(32);
     const r = verifyPromotionEnvelope(env);
     expect(r.kind).toBe('unknown_pubkey');
+  });
+
+  it('a payload no verdict was foreseen for is an error, never a throw and never valid', () => {
+    const env = signEnvelope({ orgId: 'org-1', cursor: 0, promotions_json: '[]' });
+    const odd = { toString: 1, valueOf: 1 };
+    const { _signature_pubkey_fingerprint: _, ...unnamed } = env; // without it, every key is tried
+    const payloads = [{ ...unnamed, _signature_payload_keys: [odd, 'a'] }, { ...unnamed, _signature_alg: odd }, null];
+    for (const payload of payloads as (typeof env)[]) {
+      for (const verify of [verifyPromotionEnvelope, verifyLicenseResponse, verifyGovernanceExportEnvelope]) {
+        expect(verify(payload).kind).toBe('error');
+      }
+    }
   });
 
   it('garbage signature bytes are bad_signature', () => {

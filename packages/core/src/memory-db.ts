@@ -95,8 +95,10 @@ export function sanitizeFts5QueryOr(raw: string): string {
  * v2 = 2026-11-09: session_costs gains per-response pricing columns (cost_status,
  *      unpriced_models, priced_responses, unpriced_responses, pricing_version).
  * v3 = 2026-12-23: session_cost_days, a session's cost per UTC day and model.
+ * v4 = 2026-12-28: shared_memory_envelopes, one copy of each received envelope, and
+ *      shared_memory_processed, which envelopes were read.
  */
-export const MEMORY_SCHEMA_VERSION = 3;
+export const MEMORY_SCHEMA_VERSION = 4;
 
 /**
  * Connection to the memory SQLite database.
@@ -333,8 +335,8 @@ export function migrateMemoryFilesFor4B(db: Database.Database): void {
  *   (b) `shared_memory_pending` — the inbox landing table (B-04). A verified-but-not-yet-
  *       accepted cross-repo record lives HERE and nowhere else: it is NOT in
  *       `observations`, NOT in any FTS table, NOT in the embedding index, NOT on disk.
- *       `envelope_raw` retains the VERBATIM signed bytes so accept (B-05) can RE-VERIFY
- *       them — a stored `signature_verified` boolean would be the self-certifying-flag
+ *       `shared_memory_envelopes` retains the VERBATIM signed bytes, once per envelope however
+ *       many of its notes wait here, so accept (B-05) can RE-VERIFY them — a stored `signature_verified` boolean would be the self-certifying-flag
  *       bug class Slice 4 B-01 exists to kill, so no such column exists. Revocation
  *       EXPIRES (`expired_at_epoch`), never DELETEs (S-3 extends the no-hard-delete
  *       guard's `DELETE_RE` to this table).
@@ -353,7 +355,8 @@ export function migrateSharedMemoryFor5B(db: Database.Database): void {
       record_hash TEXT NOT NULL UNIQUE,        -- identity + idempotency key (hex sha256)
       origin_repo_id TEXT NOT NULL,            -- the signed origin repo_id (v4 UUID)
       origin_repo_label TEXT NOT NULL,         -- re-slugged on read; NEVER trusted from the wire
-      envelope_raw TEXT NOT NULL,              -- the VERBATIM signed bytes; B-05 re-verifies these
+      envelope_raw TEXT NOT NULL,              -- shared_memory_envelopes.hash; in rows from before v4 the
+                                               -- envelope itself; '' once refused or withdrawn
       record_json TEXT NOT NULL,               -- the single record's canonical JSON
       received_at_epoch INTEGER NOT NULL,      -- epoch SECONDS (Slice-2 convention)
       accepted_at_epoch INTEGER,               -- set on accept (B-05); NULL while pending
@@ -362,6 +365,21 @@ export function migrateSharedMemoryFor5B(db: Database.Database): void {
     );
     CREATE INDEX IF NOT EXISTS idx_smp_origin ON shared_memory_pending(origin_repo_id);
     CREATE INDEX IF NOT EXISTS idx_smp_received ON shared_memory_pending(received_at_epoch DESC);
+
+    -- An envelope is deleted when no waiting or accepted row refers to it any more. The notes
+    -- themselves (record_json above) are not.
+    CREATE TABLE IF NOT EXISTS shared_memory_envelopes (
+      hash TEXT PRIMARY KEY,                   -- hex sha256 of the envelope
+      envelope TEXT NOT NULL                   -- the VERBATIM signed bytes; B-05 re-verifies these
+    );
+
+    -- What an import has dealt with, per origin: the envelopes it has read, and the notes that
+    -- were withdrawn before they arrived. Both are named by their hex sha256.
+    CREATE TABLE IF NOT EXISTS shared_memory_processed (
+      origin_repo_id TEXT NOT NULL,
+      hash TEXT NOT NULL,
+      PRIMARY KEY (origin_repo_id, hash)
+    ) WITHOUT ROWID;
   `);
 
   // (c) the outbound tracker (B-02/B-07). One row per exported record: it records

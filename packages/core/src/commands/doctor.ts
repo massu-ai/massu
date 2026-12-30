@@ -750,6 +750,9 @@ export async function runValidateConfig(): Promise<void> {
     if (!parsed.framework?.type) {
       warnings.push('Missing framework.type (will default to "typescript")');
     }
+    if (parsed.team?.privacy) {
+      warnings.push('team.privacy has no effect and can be removed. To keep sessions, observations and rules from being uploaded, set cloud.sync.memory: false');
+    }
 
     console.log('');
     if (warnings.length === 0) {

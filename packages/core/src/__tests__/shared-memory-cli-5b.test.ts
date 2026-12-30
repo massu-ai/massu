@@ -10,7 +10,7 @@ import { initMemorySchema, createSession } from '../memory-db.ts';
 import { exportSharedMemories } from '../shared-memory-export.ts';
 import { importSharedMemories } from '../shared-memory-sync.ts';
 import { LocalFsTransport } from '../shared-memory-transport.ts';
-import { readReposRegistry } from '../memory-repos-registry.ts';
+import { readReposRegistry, upsertRepoRegistration } from '../memory-repos-registry.ts';
 import { getSharedPin } from '../memory-repo-identity.ts';
 import { runMemoryShareCli } from '../commands/memory-share-cli.ts';
 
@@ -111,6 +111,75 @@ describe('Slice 5 B-06 — memory share/review/accept/refuse/trust CLI', () => {
     const r = await runMemoryShareCli('trust', [originLabel, '--fingerprint', fp], { db: dbB, home });
     expect(r.exitCode).toBe(0);
     expect(getSharedPin(dbB, originRepoId)).toBe(fp);
+  });
+
+  it('a label that fits two projects: trust and review pick neither and name both ids', async () => {
+    const otherId = '99999999-8888-4777-8666-555544443333';
+    upsertRepoRegistration({ ...readReposRegistry(home).repos[0], repo_id: otherId, last_seen_path: '/work/other' }, home);
+    const before = getSharedPin(dbB, originRepoId);
+    const fp = 'a'.repeat(64);
+
+    const refused = await runMemoryShareCli('trust', [originLabel, '--fingerprint', fp], { db: dbB, home });
+    expect(refused.exitCode).toBe(1);
+    expect(getSharedPin(dbB, originRepoId)).toBe(before);
+    expect(getSharedPin(dbB, otherId)).toBeNull();
+
+    const review = await runMemoryShareCli('review', [], { db: dbB, home, subscribe: [originLabel] });
+    for (const output of [refused.output, review.output]) {
+      expect(output).toContain('fits 2 projects');
+      expect(output).toContain(originRepoId);
+      expect(output).toContain(otherId);
+      expect(output).toContain('/work/other');
+    }
+    expect(review.output).toContain('memory.share.subscribe');
+
+    // Named by id, both work as before.
+    expect((await runMemoryShareCli('trust', [otherId, '--fingerprint', fp], { db: dbB, home })).exitCode).toBe(0);
+    expect(getSharedPin(dbB, otherId)).toBe(fp);
+    const byId = await runMemoryShareCli('review', [], { db: dbB, home, subscribe: [originRepoId, otherId] });
+    expect(byId.output).not.toContain('fits 2 projects');
+  });
+
+  it('review says which project a note is from by id, not only by label', async () => {
+    const r = await runMemoryShareCli('review', [], { db: dbB, home });
+    expect(r.output).toContain(`from ${originLabel} (${originRepoId})`);
+  });
+
+  it('review says how many notes are waiting when it lists only the first 500', async () => {
+    const row = dbB.prepare(`SELECT * FROM shared_memory_pending LIMIT 1`).get() as Record<string, unknown>;
+    const add = dbB.prepare(
+      `INSERT INTO shared_memory_pending (record_hash, origin_repo_id, origin_repo_label, envelope_raw, record_json, received_at_epoch)
+       VALUES (?, ?, ?, '{}', ?, ?)`,
+    );
+    for (let i = 0; i < 500; i++) {
+      add.run(i.toString(16).padStart(64, '0'), row.origin_repo_id, row.origin_repo_label, row.record_json, NOW);
+    }
+    const r = await runMemoryShareCli('review', [], { db: dbB, home });
+    expect(r.output).toContain('501 pending');
+    expect(r.output).toContain('first 500');
+  });
+
+  it('share says at once when a note could never leave, and does not mark it', async () => {
+    const cases: Array<[string, RegExp]> = [
+      ['x'.repeat(20_000), /16384 bytes/],
+      [`see ${home}/notes`, /home folder/],
+      ['ms_live_ABCdef0123456789', /secret/], // gitleaks:allow — deliberately secret-SHAPED, obviously fake fixture: this test exercises a secret detector
+    ];
+    for (const [detail, reason] of cases) {
+      const id = Number(
+        dbB
+          .prepare(
+            `INSERT INTO observations (session_id, type, title, detail, importance, origin, created_at, created_at_epoch)
+             VALUES ('S1','decision','local one',?,3,'local','2026-07-21T00:00:00Z', ?)`,
+          )
+          .run(detail, NOW).lastInsertRowid,
+      );
+      const r = await runMemoryShareCli('share', [String(id)], { db: dbB, home });
+      expect(r.exitCode).toBe(1);
+      expect(r.output).toMatch(reason);
+      expect(r.output).not.toContain(detail);
+      expect((dbB.prepare(`SELECT shareable FROM observations WHERE id=?`).get(id) as { shareable: number }).shareable).toBe(0);
+    }
   });
 
   it('an unknown subcommand exits 1 with usage', async () => {

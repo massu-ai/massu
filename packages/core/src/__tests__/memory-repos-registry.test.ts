@@ -22,7 +22,8 @@ import {
   upsertRepoRegistration,
   reposRegistryPath,
   findRepoById,
-  findRepoByLabel,
+  findReposByName,
+  describeRepoChoice,
   type RepoRegistryEntry,
 } from '../memory-repos-registry.ts';
 import { MemoryConfigSchema } from '../config-memory-schema.ts';
@@ -63,7 +64,7 @@ describe('A-03 repos registry', () => {
       expect(existsSync(p)).toBe(true);
       expect(statSync(p).mode & 0o777).toBe(0o600);
       expect(findRepoById(home, entry().repo_id)?.label).toBe('massu');
-      expect(findRepoByLabel(home, 'massu')?.repo_id).toBe(entry().repo_id);
+      expect(findReposByName(home, 'massu').map((r) => r.repo_id)).toEqual([entry().repo_id]);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
@@ -92,6 +93,21 @@ describe('A-03 repos registry', () => {
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
+  });
+});
+
+describe('the choice shown for a name that fits several projects', () => {
+  it('escapes control and direction characters, and says when no path is known', () => {
+    const evil = '/w/a\u001b[31m\nnext\u009b31m\u007f\u202Egnp\u2066\u200b\u2028end';
+    const text = describeRepoChoice('we\u202eb', [
+      entry({ last_seen_path: evil }),
+      entry({ repo_id: '99999999-8888-4777-8666-555544443333', last_seen_path: undefined as unknown as string }),
+    ]);
+    expect(text.replace(/\n/g, '')).not.toMatch(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u);
+    expect(text.split('\n')).toHaveLength(3); // the path adds no line of its own
+    expect(text).toContain('\\u{202e}');
+    expect(text).not.toContain('undefined');
+    expect(text).toContain('path not known');
   });
 });
 

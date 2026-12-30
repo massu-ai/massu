@@ -12,6 +12,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from 'os';
 import { basename, join, resolve } from 'path';
 import { resetConfig } from '../config.ts';
+import { backupFolderName } from '../lib/backup-folder.ts';
 import { createSession, getMemoryDb, initMemorySchema, MEMORY_SCHEMA_VERSION } from '../memory-db.ts';
 
 const CLI = resolve(__dirname, '../../dist/cli.js');
@@ -29,8 +30,8 @@ function read<T>(fn: (db: Database.Database) => T): T {
 }
 const version = () => read((db) => db.pragma('user_version', { simple: true }) as number);
 const copies = () => {
-  const dir = join(backups, basename(project));
-  return existsSync(dir) ? readdirSync(dir).filter((f) => !f.startsWith('.')) : [];
+  const dir = join(backups, backupFolderName(project));
+  return existsSync(dir) ? readdirSync(dir).filter((f) => !f.startsWith('.') && f !== 'project.json') : [];
 };
 
 const failureLog = () => join(project, 'failures.jsonl');
@@ -120,9 +121,12 @@ describe('a process that is marked as a hook', () => {
 
 // `dist` is absent from the public mirror by design, as in memory-recall-hook.test.ts.
 describe.skipIf(!existsSync(CLI))('memory database upgrade', () => {
-  it('a hook makes no copy itself: while another process holds the lock it still records, and nothing is copied', () => {
-    mkdirSync(join(backups, basename(project)), { recursive: true });
-    const holder = new Database(join(backups, basename(project), '.memory.lock'));
+  it.each([
+    ['this version', () => backupFolderName(project)],
+    ['a version before 2.8.1', () => basename(project)],
+  ])('a hook makes no copy itself: while %s holds the lock it still records, and nothing is copied', (_, folder) => {
+    mkdirSync(join(backups, folder()), { recursive: true });
+    const holder = new Database(join(backups, folder(), '.memory.lock'));
     holder.exec('BEGIN IMMEDIATE');
     try {
       expect(run(['hook-runner', 'post-tool-use'], toolUse).status).toBe(0);
@@ -139,7 +143,7 @@ describe.skipIf(!existsSync(CLI))('memory database upgrade', () => {
     expect(run(['hook-runner', 'post-tool-use'], toolUse).status).toBe(0);
     await until(() => version() === MEMORY_SCHEMA_VERSION);
     expect(copies()).toHaveLength(1);
-    const copy = new Database(join(backups, basename(project), copies()[0]), { readonly: true });
+    const copy = new Database(join(backups, backupFolderName(project), copies()[0]), { readonly: true });
     try {
       expect(copy.pragma('user_version', { simple: true })).toBe(2);
       expect(copy.prepare("SELECT 1 FROM sessions WHERE session_id = 'before'").get()).toBeDefined();

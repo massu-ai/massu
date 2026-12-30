@@ -227,7 +227,7 @@ const RETRY_DELAYS = [1000, 2000, 4000]; // exponential backoff
  * To re-derive these: run scripts/measure-sync-latency.sh and read the mean. Do not
  * copy a number out of this comment into a plan — re-run it.
  */
-const DEFAULT_CLOUD_REQUEST_TIMEOUT_MS = 15_000;
+export const DEFAULT_CLOUD_REQUEST_TIMEOUT_MS = 15_000;
 const SYNC_DEADLINE_MS = 20_000;
 /** Below this much remaining budget, a further attempt cannot plausibly finish. */
 const MIN_ATTEMPT_BUDGET_MS = 1_000;
@@ -260,6 +260,23 @@ export interface SyncOptions {
    * a queued item is already a retry, and in-call backoff spent the session-end budget sleeping.
    */
   maxAttempts?: number;
+}
+
+/** One POST to `/sync`: the request itself, with no retry, no queue and no recorded refusal. */
+export function postSync(cloud: { endpoint: string; apiKey: string }, payload: unknown, timeoutMs: number): Promise<Response> {
+  return fetch(`${cloud.endpoint}/sync`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${cloud.apiKey}`,
+    },
+    // Cutting a text can split an emoji, and Postgres refuses the half that is left.
+    body: JSON.stringify(payload, (_k, v) => (typeof v === 'string' ? wellFormed(v) : v)),
+    // P-H003: bounded request — AbortSignal.timeout fires AbortError when
+    // the request stalls (DNS failure, TCP unreachable, slow server). Cleans
+    // up before hook timeout kills the whole process.
+    signal: AbortSignal.timeout(timeoutMs),
+  });
 }
 
 /**
@@ -418,19 +435,7 @@ export async function syncToCloud(
       // every consumer appends its own path. Session-data sync targets the
       // `/sync` ingest — consistent with validateLicense → `/validate-key` and
       // team-rule-sync → `/promoted-rules`.
-      const response = await fetch(`${endpoint}/sync`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${cloud.apiKey}`,
-        },
-        // Cutting a text can split an emoji, and Postgres refuses the half that is left.
-        body: JSON.stringify(filteredPayload, (_k, v) => (typeof v === 'string' ? wellFormed(v) : v)),
-        // P-H003: bounded request — AbortSignal.timeout fires AbortError when
-        // the request stalls (DNS failure, TCP unreachable, slow server). Cleans
-        // up before hook timeout kills the whole process.
-        signal: AbortSignal.timeout(requestTimeoutMs),
-      });
+      const response = await postSync({ endpoint, apiKey: cloud.apiKey }, filteredPayload, requestTimeoutMs);
 
       if (!response.ok) {
         // Keep the server's own reason: the body says WHY (e.g. "Sync not available for current
@@ -595,7 +600,7 @@ function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-async function readErrorReason(response: Response): Promise<string> {
+export async function readErrorReason(response: Response): Promise<string> {
   try {
     const text = (await response.text()).slice(0, 300);
     try {

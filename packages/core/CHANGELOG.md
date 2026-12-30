@@ -10,6 +10,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > redistributed under the **Apache License 2.0**. Full license + NOTICE:
 > `packages/core/assets/embedder/MODEL-LICENSE`.
 
+## [2.8.0] - 2026-12-27
+
+### Added
+
+- **Session Replay: read your past conversations on massu.ai.** It is off until you run
+  `massu replay on` in a project, and nothing in a repository can switch it on. From then on, that
+  project's conversations upload at the end of each reply. They are stored encrypted, open only to you
+  and your organization's owner, and are deleted 30 days after upload. **Every member of your
+  organization can still read part of each session**: cloud sync stores up to the first 500 characters
+  of your first message as the session's summary, and the session's observations. That was so before
+  Session Replay, and `massu replay off` and `delete` do not change it. Known secret shapes are
+  removed on your machine first; others may remain. Needs the Enterprise plan. `massu replay status`,
+  `off` and `delete` show, stop and remove it.
+
+### Changed
+
+- **Only the author and the organization's owner can open an uploaded conversation.** Other members
+  cannot, but they see the session's summary, which holds the start of its first message.
+- **The deletion setting is stated as it works**: uploaded conversations are deleted 30 days after upload.
+
+### Fixed
+
+- **A conversation is stored once in local memory.** A reply that used several tools was kept once per
+  tool result.
+- **The organization's data export contains readable conversations and notes**, not encrypted text.
+
 ## [2.7.1] - 2026-12-26
 
 ### Added

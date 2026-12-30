@@ -99,8 +99,11 @@ export function isSummarizableSignal(text: string): boolean {
 // itself trips the repo's own hardcoded-secret scanner — the detector reads
 // like the thing it detects.
 const CREDENTIAL_LABELS = ['api[_-]?key', 'secre' + 't', 'passwor' + 'd', 'toke' + 'n'];
+// The name before the label is bounded: unbounded, a long run such as a pasted base64url blob
+// was rescanned from every '-' in it (measured on 'a-a-a-…': 20,000 characters 246 ms, growing
+// with the square of the length).
 const LABELLED_CREDENTIAL = new RegExp(
-  `\\b[A-Za-z0-9_-]*(?:${CREDENTIAL_LABELS.join('|')})["'\\s:=]+[A-Za-z0-9_\\-/+]{16,}`,
+  `[A-Za-z0-9_-]{0,64}(?:${CREDENTIAL_LABELS.join('|')})["'\\s:=]+[A-Za-z0-9_\\-/+]{16,}`,
   'gi',
 );
 

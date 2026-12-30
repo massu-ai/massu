@@ -49,15 +49,9 @@ This helps prevent merge conflicts and duplicated effort.
 
 ## Privacy Controls
 
-Team features respect privacy settings:
+The `team.privacy` settings (`share_file_paths`, `share_code_snippets`, `share_observations`) are accepted in the config but **have no effect yet**. Do not rely on them to keep anything private.
 
-| Setting | Default | What It Controls |
-|---------|---------|-----------------|
-| `share_file_paths` | true | File paths in shared observations |
-| `share_code_snippets` | false | Actual code content |
-| `share_observations` | true | Observation summaries |
-
-With default settings, team members can see which files were worked on and what was decided, but not the actual code changes.
+To stop sessions, summaries, observations and rules from being uploaded, set `cloud.sync.memory: false`. See [What Gets Synced](/docs/guides/cloud-setup#what-gets-synced).
 
 ## Sync Backends
 
@@ -89,7 +83,6 @@ Team data is synced through a shared database location (e.g., a network drive or
 
 ## Tips
 
-- Start with `share_code_snippets: false` for privacy
 - Expertise scores are most useful after 2-3 weeks of data collection
 - Run `massu_team_conflicts` at standup meetings to coordinate work
 - High expertise in a module means that developer is the go-to person for questions about it

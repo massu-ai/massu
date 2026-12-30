@@ -175,6 +175,11 @@ async function main(): Promise<void> {
       process.exit((await runSyncCommand(args.slice(1))).exitCode);
       return;
     }
+    case 'replay': {
+      const { runReplayCommand } = await import('./commands/replay.ts');
+      process.exit((await runReplayCommand(args.slice(1))).exitCode);
+      return;
+    }
     case 'consolidate': {
       const { runConsolidateCommand } = await import('./commands/consolidate.ts');
       const result = await runConsolidateCommand(args.slice(1));
@@ -331,6 +336,7 @@ Commands:
   rule <sub>        Auto-learning rule-candidate side-effects: record-shown <prompt_hash>
   consolidate       Run the memory consolidation pass (--dry-run, --json, --budget-ms N)
   sync --history    Upload this project's past sessions to the dashboard (--dry-run to count only)
+  replay <sub>      Upload this project's conversations for Session Replay, off by default: on | off | status | delete
 
 Options:
   --help, -h        Show this help message

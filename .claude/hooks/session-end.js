@@ -416,6 +416,10 @@ Hint: run \`massu config refresh\` to regenerate a valid config or fix the liste
   }
   return _config;
 }
+function getResolvedApiKeySource() {
+  getConfig();
+  return _resolvedApiKeySource;
+}
 function getResolvedPaths() {
   const config = getConfig();
   const root = getProjectRoot();
@@ -4733,6 +4737,21 @@ var DEFAULT_CLOUD_REQUEST_TIMEOUT_MS = 15e3;
 var SYNC_DEADLINE_MS = 2e4;
 var MIN_ATTEMPT_BUDGET_MS = 1e3;
 var MIN_SYNC_ATTEMPT_MS = 3e3;
+function postSync(cloud, payload, timeoutMs) {
+  return fetch(`${cloud.endpoint}/sync`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": `Bearer ${cloud.apiKey}`
+    },
+    // Cutting a text can split an emoji, and Postgres refuses the half that is left.
+    body: JSON.stringify(payload, (_k, v) => typeof v === "string" ? wellFormed(v) : v),
+    // P-H003: bounded request — AbortSignal.timeout fires AbortError when
+    // the request stalls (DNS failure, TCP unreachable, slow server). Cleans
+    // up before hook timeout kills the whole process.
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+}
 async function syncToCloud(db, payload, opts = {}) {
   const config = getConfig();
   const cloud = config.cloud;
@@ -4837,19 +4856,7 @@ async function syncToCloud(db, payload, opts = {}) {
     }
     const requestTimeoutMs = Math.min(configuredTimeoutMs, remainingMs);
     try {
-      const response = await fetch(`${endpoint}/sync`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${cloud.apiKey}`
-        },
-        // Cutting a text can split an emoji, and Postgres refuses the half that is left.
-        body: JSON.stringify(filteredPayload, (_k, v) => typeof v === "string" ? wellFormed(v) : v),
-        // P-H003: bounded request — AbortSignal.timeout fires AbortError when
-        // the request stalls (DNS failure, TCP unreachable, slow server). Cleans
-        // up before hook timeout kills the whole process.
-        signal: AbortSignal.timeout(requestTimeoutMs)
-      });
+      const response = await postSync({ endpoint, apiKey: cloud.apiKey }, filteredPayload, requestTimeoutMs);
       if (!response.ok) {
         const reason = await readErrorReason(response);
         lastError = `HTTP ${response.status}: ${reason}`;
@@ -5884,13 +5891,441 @@ async function uploadHistory(db, opts) {
   return out;
 }
 
+// src/cloud-replay.ts
+import { realpathSync } from "fs";
+import { createHash as createHash2, createHmac as createHmac2, randomUUID as randomUUID3, timingSafeEqual as timingSafeEqual2 } from "crypto";
+init_config();
+init_hook_failure_signal();
+
+// src/memory-authorship.ts
+import { createHmac, randomBytes, timingSafeEqual } from "crypto";
+import { readFileSync as readFileSync6, writeFileSync as writeFileSync3, existsSync as existsSync11, mkdirSync as mkdirSync7, chmodSync as chmodSync3, statSync as statSync3 } from "fs";
+import { homedir as homedir4 } from "os";
+import { resolve as resolve6 } from "path";
+function renderKeyPath(home = homedir4()) {
+  return resolve6(home, ".massu", "render-key");
+}
+function readRenderKey(home = homedir4()) {
+  const p = renderKeyPath(home);
+  try {
+    if (!existsSync11(p)) return void 0;
+    const raw = readFileSync6(p);
+    if (raw.length !== 32) return void 0;
+    return raw;
+  } catch {
+    return void 0;
+  }
+}
+function ensureRenderKey(home = homedir4()) {
+  const existing = readRenderKey(home);
+  if (existing) return existing;
+  const p = renderKeyPath(home);
+  try {
+    const dir = resolve6(home, ".massu");
+    mkdirSync7(dir, { recursive: true, mode: 448 });
+    try {
+      chmodSync3(dir, 448);
+    } catch {
+    }
+    const key = randomBytes(32);
+    writeFileSync3(p, key, { mode: 384 });
+    try {
+      chmodSync3(p, 384);
+    } catch {
+    }
+    return key;
+  } catch {
+    return void 0;
+  }
+}
+
+// src/cloud-replay.ts
+init_memory_db();
+
+// src/consolidation-config.ts
+init_config();
+var DEFAULT_CONSOLIDATION_CONFIG = {
+  enabled: true,
+  sessionSweepEnabled: true,
+  // llmEndpoint / llmModel deliberately UNSET: the shipped default is
+  // zero-LLM, zero-network, works offline on any machine.
+  summarizeAfterDays: 5,
+  // inside the 7-day conversation_turns prune window
+  retentionDays: 90,
+  importanceFloor: 2,
+  protectedTypes: ["decision", "cr_violation", "incident_near_miss"],
+  usageWarmupDays: 30,
+  usageDecay: 0.9,
+  reweightIntervalDays: 1,
+  promoteMinOccurrences: 3,
+  budgetMs: 3e3,
+  suggestUpgrades: true,
+  suggestIntervalDays: 30
+};
+function resolveConsolidationConfig() {
+  try {
+    const c = getConfig().memory?.consolidation;
+    if (!c) return { ...DEFAULT_CONSOLIDATION_CONFIG };
+    return { ...DEFAULT_CONSOLIDATION_CONFIG, ...c };
+  } catch {
+    return { ...DEFAULT_CONSOLIDATION_CONFIG };
+  }
+}
+
+// src/memory-llm.ts
+var LLM_API_KEY_ENV = "MASSU_MEMORY_LLM_API_KEY";
+var DEFAULT_BUDGET_MS = 2e4;
+var DEFAULT_MAX_CHARS = 900;
+var NOISE_PATTERNS = [
+  /<command-(name|message|args)>/i,
+  /<local-command-[^>]*>/i,
+  /^\s*<[a-z-]+>\s*$/i,
+  /^\s*(ok|okay|thanks|thank you|yes|no|yep|nope|sure|continue|proceed|go ahead)\s*[.!]?\s*$/i,
+  /^\s*\/[a-z-]+\s*$/i,
+  // a bare slash-command invocation
+  /system-reminder/i
+];
+function isSummarizableSignal(text) {
+  const t2 = text.trim();
+  if (t2.length < 25) return false;
+  return !NOISE_PATTERNS.some((re) => re.test(t2));
+}
+var CREDENTIAL_LABELS = ["api[_-]?key", "secret", "password", "token"];
+var LABELLED_CREDENTIAL = new RegExp(
+  `[A-Za-z0-9_-]{0,64}(?:${CREDENTIAL_LABELS.join("|")})["'\\s:=]+[A-Za-z0-9_\\-/+]{16,}`,
+  "gi"
+);
+var SECRET_PATTERNS = [
+  [/\bms_live_[A-Za-z0-9_-]{6,}/g, "ms_live_[REDACTED]", "MASSU_LIVE_KEY"],
+  [/\bsk-[A-Za-z0-9_-]{16,}/g, "sk-[REDACTED]", "OPENAI_STYLE_KEY"],
+  [/\b(gh[pousr]|github_pat)_[A-Za-z0-9_]{16,}/g, "[REDACTED_TOKEN]", "GITHUB_TOKEN"],
+  [/\bsbp_[A-Za-z0-9]{16,}/g, "sbp_[REDACTED]", "SUPABASE_TOKEN"],
+  [/\bAKIA[0-9A-Z]{12,}/g, "[REDACTED_AWS_KEY]", "AWS_ACCESS_KEY"],
+  [
+    /\bey[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}/g,
+    "[REDACTED_JWT]",
+    "JWT"
+  ],
+  [LABELLED_CREDENTIAL, "[REDACTED_CREDENTIAL]", "LABELLED_CREDENTIAL"]
+];
+function redactSecrets(text) {
+  let out = text;
+  for (const [re, replacement] of SECRET_PATTERNS) out = out.replace(re, replacement);
+  return out;
+}
+function containsSecret(text) {
+  for (const [re, , name] of SECRET_PATTERNS) {
+    re.lastIndex = 0;
+    const hit = re.test(text);
+    re.lastIndex = 0;
+    if (hit) return { matched: true, patternName: name };
+  }
+  return { matched: false };
+}
+function extractiveSummary(sources, maxChars = DEFAULT_MAX_CHARS) {
+  const cleaned = sources.map((s, i) => ({ ...s, i, text: s.text.replace(/\s+/g, " ").trim() })).filter((s) => isSummarizableSignal(s.text));
+  if (cleaned.length === 0) return "";
+  const ranked = [...cleaned].sort((a, b) => b.weight - a.weight || a.i - b.i);
+  const picked = [];
+  let used = 0;
+  for (const s of ranked) {
+    const cost = s.text.length + 1;
+    if (used + cost > maxChars) continue;
+    picked.push(s);
+    used += cost;
+  }
+  if (picked.length === 0) {
+    return ranked[0].text.slice(0, maxChars);
+  }
+  picked.sort((a, b) => a.i - b.i);
+  return picked.map((s) => s.text).join(" ");
+}
+async function summarizeViaEndpoint(endpoint, model, material, budgetMs, maxChars) {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), budgetMs);
+    const apiKey = process.env[LLM_API_KEY_ENV];
+    const headers = { "content-type": "application/json" };
+    if (apiKey) headers["authorization"] = `Bearer ${apiKey}`;
+    let resp;
+    try {
+      resp = await fetch(`${endpoint.replace(/\/+$/, "")}/v1/chat/completions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model,
+          // a NAME/ALIAS the user configured — never a physical model id
+          messages: [
+            {
+              role: "system",
+              content: "You distill a software engineering session into ONE durable lesson a developer will read months later. Be concrete and factual. State what broke, what was tried and rejected, and what actually worked. Invent nothing that is not in the input."
+            },
+            { role: "user", content: material }
+          ],
+          max_tokens: 400,
+          temperature: 0.2
+        }),
+        signal: controller.signal
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    const text = data.choices?.[0]?.message?.content;
+    if (typeof text !== "string" || !text.trim()) return null;
+    return text.trim().slice(0, maxChars);
+  } catch {
+    return null;
+  }
+}
+async function summarizeText(sources, opts = {}) {
+  const cfg = opts.config ?? resolveConsolidationConfig();
+  const maxChars = opts.maxChars ?? DEFAULT_MAX_CHARS;
+  const budgetMs = opts.budgetMs ?? DEFAULT_BUDGET_MS;
+  const extractive = extractiveSummary(sources, maxChars);
+  if (!cfg.llmEndpoint || !cfg.llmModel || !extractive) {
+    return { text: extractive, tier: "extractive" };
+  }
+  const material = redactSecrets(
+    sources.map((s) => s.text.replace(/\s+/g, " ").trim()).filter(Boolean).join("\n")
+  );
+  const viaModel = await summarizeViaEndpoint(
+    cfg.llmEndpoint,
+    cfg.llmModel,
+    material,
+    budgetMs,
+    maxChars
+  );
+  return viaModel ? { text: viaModel, tier: "model" } : { text: extractive, tier: "extractive" };
+}
+
+// src/cloud-replay.ts
+var GRANT_KEY = "replay_grant";
+var ROW_PREFIX = "replay:";
+var LEASE_PREFIX = "replay_lease:";
+var MAC_DOMAIN = "massu.session-replay.v1";
+var TURN_STRIDE = 1e4;
+var REPLY_SLOT = TURN_STRIDE - 1;
+var MORE_TOOLS_SLOT = REPLY_SLOT - 1;
+var MAX_REQUEST_TURNS = 500;
+var MAX_REQUEST_BYTES = 7e5;
+var MIN_REQUEST_BYTES = 2e4;
+var MAX_CONTENT_CHARS = 1e5;
+var MAX_REQUESTS_PER_RUN = 5;
+var MIN_UPLOAD_MS2 = 3e3;
+var HOUR_MS = 60 * 60 * 1e3;
+var HOLD_MS = {
+  400: 24 * HOUR_MS,
+  403: 24 * HOUR_MS,
+  413: 24 * HOUR_MS,
+  422: 24 * HOUR_MS,
+  401: HOUR_MS,
+  404: HOUR_MS,
+  503: HOUR_MS,
+  // 200 without counting every turn: a server that does not know this request yet.
+  200: HOUR_MS
+};
+var DATA_REFUSED2 = [400, 413, 422];
+var COMPACTION_SUMMARY = "This session is being continued from a previous conversation";
+var keyId2 = (apiKey) => createHash2("sha256").update(apiKey).digest("hex").slice(0, 12);
+function grantMac(g, machineKey) {
+  const own = createHmac2("sha256", machineKey).update(MAC_DOMAIN).digest();
+  return createHmac2("sha256", own).update(JSON.stringify([realpathSync(getProjectRoot()), g.id, g.since, g.endpoint, g.key])).digest("hex");
+}
+function readGrant(db) {
+  const raw = getMemoryMeta(db, GRANT_KEY);
+  if (!raw) return null;
+  try {
+    const { mac, ...g } = JSON.parse(raw);
+    const machineKey = readRenderKey();
+    if (!machineKey) return null;
+    const want = Buffer.from(grantMac(g, machineKey));
+    const got = Buffer.from(String(mac));
+    return want.length === got.length && timingSafeEqual2(want, got) ? g : null;
+  } catch {
+    return null;
+  }
+}
+function destinationProblem(g) {
+  const cloud = getConfig().cloud;
+  if (!cloud?.enabled || !cloud.apiKey || !cloud.endpoint) return "cloud sync is not set up for this project (run: massu login)";
+  if (cloud.sync?.memory === false) return "session uploads are turned off in this project (cloud.sync.memory)";
+  if (cloud.endpoint !== g.endpoint) return `the cloud address changed to ${cloud.endpoint} after Replay was switched on`;
+  if (getResolvedApiKeySource() === "config" && keyId2(cloud.apiKey) !== g.key) return "the key in massu.config.yaml changed after Replay was switched on";
+  return null;
+}
+function readRow(db, sid) {
+  try {
+    const row = JSON.parse(getMemoryMeta(db, ROW_PREFIX + sid) ?? "null");
+    return row && Number.isInteger(row.next) && Number.isInteger(row.high) ? row : null;
+  } catch {
+    return null;
+  }
+}
+var writeRow = (db, sid, row) => setMemoryMeta(db, ROW_PREFIX + sid, JSON.stringify(row));
+function usedTurnFloor(db, sid) {
+  const row = readRow(db, sid);
+  return row ? Math.max(row.high, Math.floor((row.next - 1) / TURN_STRIDE)) : 0;
+}
+function noteCapturedTurns(db, sid, grant, turns) {
+  const row = readRow(db, sid);
+  if (row?.grant === grant.id) return;
+  const first = turns.find((t2) => Date.parse(t2.startedAt ?? "") >= grant.since);
+  if (first) writeRow(db, sid, { grant: grant.id, next: first.turn * TURN_STRIDE, high: row?.high ?? 0, uploaded: row?.uploaded });
+}
+function clean(text) {
+  const safe = redactSecrets(text);
+  return safe.length <= MAX_CONTENT_CHARS ? safe : `${safe.slice(0, MAX_CONTENT_CHARS)}
+[${safe.length - MAX_CONTENT_CHARS} more characters were not uploaded]`;
+}
+function toWireTurns(t2) {
+  const base = t2.turn_number * TURN_STRIDE;
+  const at = { timestamp: t2.created_at };
+  let tools = [];
+  try {
+    tools = JSON.parse(t2.tool_calls_json ?? "[]");
+  } catch {
+  }
+  const out = [{
+    turn_number: base,
+    role: "user",
+    tokens: t2.prompt_tokens ?? 0,
+    ...at,
+    content: t2.user_prompt.startsWith(COMPACTION_SUMMARY) ? "[Summary of the earlier conversation: not uploaded]" : clean(t2.user_prompt)
+  }];
+  const kept = tools.slice(0, MORE_TOOLS_SLOT - 1);
+  kept.forEach((tool, i) => out.push({
+    turn_number: base + 1 + i,
+    role: "tool_use",
+    tool_name: tool.name,
+    ...at,
+    content: clean(tool.input_summary) + (tool.is_error ? " [error]" : "")
+  }));
+  if (tools.length > kept.length) {
+    out.push({ turn_number: base + MORE_TOOLS_SLOT, role: "tool_use", tool_name: "more", content: `[${tools.length - kept.length} more tool calls were not uploaded]`, ...at });
+  }
+  if (t2.assistant_response) {
+    out.push({ turn_number: base + REPLY_SLOT, role: "assistant", content: clean(t2.assistant_response), tokens: t2.response_tokens ?? 0, ...at });
+  }
+  return out;
+}
+function nextRequest(db, sid, row) {
+  const limit = row.maxBytes ?? MAX_REQUEST_BYTES;
+  const turns = [];
+  let bytes = 0;
+  let next = row.next;
+  let high = row.high;
+  const from = Math.floor(row.next / TURN_STRIDE);
+  const stored = db.prepare(
+    "SELECT DISTINCT turn_number AS n FROM conversation_turns WHERE session_id = ? AND turn_number >= ? ORDER BY turn_number LIMIT ?"
+  ).all(sid, from, MAX_REQUEST_TURNS);
+  for (const { n } of stored) {
+    const [t2] = getConversationTurns(db, sid, { turnFrom: n, turnTo: n });
+    for (const w of toWireTurns(t2)) {
+      if (w.turn_number < row.next) continue;
+      const size = Buffer.byteLength(JSON.stringify(w)) + 1;
+      if (turns.length === MAX_REQUEST_TURNS || turns.length > 0 && bytes + size > limit) return { turns, next, high };
+      turns.push(w);
+      bytes += size;
+      next = w.turn_number + 1;
+      high = Math.max(high, n);
+    }
+    next = (n + 1) * TURN_STRIDE;
+  }
+  return turns.length > 0 ? { turns, next, high } : null;
+}
+var CONNECTION_LOST = /* @__PURE__ */ new Set(["ECONNRESET", "EPIPE", "UND_ERR_SOCKET"]);
+async function post(payload, timeoutMs) {
+  const cloud = getConfig().cloud;
+  const deadlineAt = Date.now() + timeoutMs;
+  for (let retried = false; ; retried = true) {
+    try {
+      const res = await postSync({ endpoint: cloud.endpoint, apiKey: cloud.apiKey }, payload, Math.min(deadlineAt - Date.now(), cloud.requestTimeoutMs ?? DEFAULT_CLOUD_REQUEST_TIMEOUT_MS));
+      if (res.status !== 200) return { status: res.status, reason: `HTTP ${res.status}: ${await readErrorReason(res)}` };
+      return { status: 200, body: await res.json(), reason: "the server did not confirm every turn" };
+    } catch (err) {
+      const timedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+      const code = String(err?.cause?.code ?? "");
+      if (!retried && CONNECTION_LOST.has(code) && deadlineAt - Date.now() >= MIN_UPLOAD_MS2) continue;
+      return { status: 0, timedOut, reason: `${err instanceof Error ? err.message : String(err)}${code && ` (${code})`}` };
+    }
+  }
+}
+function freeLease(db, sid) {
+  releaseMetaLease(db, LEASE_PREFIX + sid);
+  db.prepare("DELETE FROM memory_meta WHERE key = ? AND value = ''").run(LEASE_PREFIX + sid);
+}
+function waiting(db, grant, first) {
+  const stored = db.prepare(
+    "SELECT session_id AS sid, MAX(turn_number) AS last FROM conversation_turns GROUP BY session_id ORDER BY session_id = ? DESC, MAX(id) DESC LIMIT 100000"
+  ).all(first);
+  return stored.filter(({ sid, last }) => {
+    const row = readRow(db, sid);
+    return row?.grant === grant.id && last >= Math.floor(row.next / TURN_STRIDE);
+  }).map((s) => s.sid);
+}
+async function uploadReplay(db, opts) {
+  const out = { sent: 0 };
+  const grant = readGrant(db);
+  if (!grant) return out;
+  const problem = destinationProblem(grant);
+  if (problem) return { sent: 0, stopped: problem };
+  let requests = 0;
+  for (const sid of waiting(db, grant, opts.first)) {
+    if (getMemoryMeta(db, UNSENT_PREFIX + sid) !== null) continue;
+    if ((readRow(db, sid)?.holdUntil ?? 0) > Date.now()) continue;
+    if (!tryAcquireMetaLease(db, LEASE_PREFIX + sid, Math.ceil(Math.max(0, opts.deadlineAt - Date.now()) / 1e3) + 5)) continue;
+    try {
+      for (; ; ) {
+        const tooLate = () => opts.deadlineAt - Date.now() < MIN_UPLOAD_MS2;
+        if (tooLate() || requests >= MAX_REQUESTS_PER_RUN) return { ...out, stopped: "the rest is sent next time" };
+        const row = readRow(db, sid);
+        if (readGrant(db)?.id !== grant.id || row?.grant !== grant.id) break;
+        const req3 = nextRequest(db, sid, row);
+        if (!req3) break;
+        const smaller = () => {
+          const limit = row.maxBytes ?? MAX_REQUEST_BYTES;
+          return req3.turns.length > 1 && limit > MIN_REQUEST_BYTES ? { maxBytes: Math.max(MIN_REQUEST_BYTES, Math.floor(limit / 2)) } : {};
+        };
+        if (tooLate()) {
+          writeRow(db, sid, { ...row, ...smaller() });
+          return { ...out, stopped: "the rest is sent next time" };
+        }
+        writeRow(db, sid, { ...row, high: req3.high, uploaded: true });
+        requests++;
+        const answer = await post({ transcripts: [{ session_local_id: sid, turns: req3.turns }] }, opts.deadlineAt - Date.now());
+        if (answer.status === 200 && answer.body?.synced?.transcripts === req3.turns.length) {
+          writeRow(db, sid, { grant: grant.id, next: req3.next, high: req3.high, uploaded: true, maxBytes: row.maxBytes });
+          out.sent += req3.turns.length;
+          continue;
+        }
+        const next = { ...row, high: req3.high, uploaded: true, problem: answer.reason };
+        const shrunk = answer.timedOut || answer.status === 413 ? smaller() : {};
+        if (shrunk.maxBytes) {
+          next.maxBytes = shrunk.maxBytes;
+        } else if (HOLD_MS[answer.status]) {
+          next.holdUntil = Date.now() + HOLD_MS[answer.status];
+        }
+        if (answer.status === 404) markUnsent(db, sid);
+        writeRow(db, sid, next);
+        if (DATA_REFUSED2.includes(answer.status)) recordHookFailure("cloud-replay", new Error(answer.reason), { sessionId: sid });
+        return { ...out, stopped: answer.reason };
+      }
+    } finally {
+      freeLease(db, sid);
+    }
+  }
+  return out;
+}
+
 // src/hooks/session-end.ts
 init_memory_db();
 init_rule_delivery();
 
 // src/session-archiver.ts
-import { existsSync as existsSync11, readFileSync as readFileSync6, writeFileSync as writeFileSync3, mkdirSync as mkdirSync7, renameSync as renameSync3 } from "fs";
-import { resolve as resolve6, dirname as dirname10 } from "path";
+import { existsSync as existsSync12, readFileSync as readFileSync7, writeFileSync as writeFileSync4, mkdirSync as mkdirSync8, renameSync as renameSync3 } from "fs";
+import { resolve as resolve7, dirname as dirname10 } from "path";
 
 // src/session-state-generator.ts
 init_memory_db();
@@ -6041,29 +6476,29 @@ function archiveAndRegenerate(db, sessionId) {
   const archiveDir = resolved.sessionArchivePath;
   let archived = false;
   let archivePath;
-  if (existsSync11(currentMdPath)) {
-    const existingContent = readFileSync6(currentMdPath, "utf-8");
+  if (existsSync12(currentMdPath)) {
+    const existingContent = readFileSync7(currentMdPath, "utf-8");
     if (existingContent.trim().length > 10) {
       const { date, slug } = extractArchiveInfo(existingContent);
-      archivePath = resolve6(archiveDir, `${date}-${slug}.md`);
-      if (!existsSync11(archiveDir)) {
-        mkdirSync7(archiveDir, { recursive: true });
+      archivePath = resolve7(archiveDir, `${date}-${slug}.md`);
+      if (!existsSync12(archiveDir)) {
+        mkdirSync8(archiveDir, { recursive: true });
       }
       try {
         renameSync3(currentMdPath, archivePath);
         archived = true;
       } catch (_e) {
-        writeFileSync3(archivePath, existingContent);
+        writeFileSync4(archivePath, existingContent);
         archived = true;
       }
     }
   }
   const newContent = generateCurrentMd(db, sessionId);
   const dir = dirname10(currentMdPath);
-  if (!existsSync11(dir)) {
-    mkdirSync7(dir, { recursive: true });
+  if (!existsSync12(dir)) {
+    mkdirSync8(dir, { recursive: true });
   }
-  writeFileSync3(currentMdPath, newContent, "utf-8");
+  writeFileSync4(currentMdPath, newContent, "utf-8");
   return { archived, archivePath, newContent };
 }
 function extractArchiveInfo(content) {
@@ -6099,64 +6534,20 @@ import { homedir as homedir6 } from "os";
 import { join as join8, dirname as dirname12 } from "path";
 
 // src/security/promotion-apply-mac.ts
-import { createHmac as createHmac2, timingSafeEqual as timingSafeEqual2 } from "crypto";
+import { createHmac as createHmac3, timingSafeEqual as timingSafeEqual3 } from "crypto";
 import { homedir as homedir5 } from "os";
-
-// src/memory-authorship.ts
-import { createHmac, randomBytes, timingSafeEqual } from "crypto";
-import { readFileSync as readFileSync7, writeFileSync as writeFileSync4, existsSync as existsSync12, mkdirSync as mkdirSync8, chmodSync as chmodSync3, statSync as statSync3 } from "fs";
-import { homedir as homedir4 } from "os";
-import { resolve as resolve7 } from "path";
-function renderKeyPath(home = homedir4()) {
-  return resolve7(home, ".massu", "render-key");
-}
-function readRenderKey(home = homedir4()) {
-  const p = renderKeyPath(home);
-  try {
-    if (!existsSync12(p)) return void 0;
-    const raw = readFileSync7(p);
-    if (raw.length !== 32) return void 0;
-    return raw;
-  } catch {
-    return void 0;
-  }
-}
-function ensureRenderKey(home = homedir4()) {
-  const existing = readRenderKey(home);
-  if (existing) return existing;
-  const p = renderKeyPath(home);
-  try {
-    const dir = resolve7(home, ".massu");
-    mkdirSync8(dir, { recursive: true, mode: 448 });
-    try {
-      chmodSync3(dir, 448);
-    } catch {
-    }
-    const key = randomBytes(32);
-    writeFileSync4(p, key, { mode: 384 });
-    try {
-      chmodSync3(p, 384);
-    } catch {
-    }
-    return key;
-  } catch {
-    return void 0;
-  }
-}
-
-// src/security/promotion-apply-mac.ts
 var DOMAIN = "massu.promotion-apply.v1";
 function canonical(f) {
   return [DOMAIN, f.origin, f.org_id, f.prompt_hash, f.destination, f.draft_text].join("\n");
 }
 function deriveApplyKey(renderKey) {
-  return createHmac2("sha256", renderKey).update(DOMAIN, "utf8").digest();
+  return createHmac3("sha256", renderKey).update(DOMAIN, "utf8").digest();
 }
 function computePromotionApplyMac(fields, home = homedir5()) {
   try {
     const key = ensureRenderKey(home);
     if (!key) return null;
-    return createHmac2("sha256", deriveApplyKey(key)).update(canonical(fields), "utf8").digest("hex");
+    return createHmac3("sha256", deriveApplyKey(key)).update(canonical(fields), "utf8").digest("hex");
   } catch {
     return null;
   }
@@ -6168,7 +6559,7 @@ init_config();
 // src/license.ts
 init_config();
 init_memory_db();
-import { createHash as createHash2 } from "crypto";
+import { createHash as createHash3 } from "crypto";
 
 // src/security/ed25519-envelope-verifier.ts
 import { createPublicKey, verify as cryptoVerify } from "crypto";
@@ -6317,7 +6708,7 @@ function getCachedTierReadOnly(memDb) {
   const ownsDb = !memDb;
   const db = memDb ?? getMemoryDb();
   try {
-    const keyHash = createHash2("sha256").update(apiKey).digest("hex");
+    const keyHash = createHash3("sha256").update(apiKey).digest("hex");
     const cached = db.prepare(
       "SELECT tier, valid_until, last_validated, features, signed_payload_json FROM license_cache WHERE api_key_hash = ?"
     ).get(keyHash);
@@ -6346,7 +6737,7 @@ function getCachedOrgId(memDb) {
   const ownsDb = !memDb;
   const db = memDb ?? getMemoryDb();
   try {
-    const keyHash = createHash2("sha256").update(apiKey).digest("hex");
+    const keyHash = createHash3("sha256").update(apiKey).digest("hex");
     const cached = db.prepare(
       "SELECT tier, valid_until, last_validated, features, signed_payload_json FROM license_cache WHERE api_key_hash = ?"
     ).get(keyHash);
@@ -6411,7 +6802,7 @@ import {
   fsyncSync as fsyncSync2,
   closeSync as closeSync3,
   existsSync as existsSync13,
-  realpathSync,
+  realpathSync as realpathSync2,
   unlinkSync as unlinkSync2,
   accessSync as accessSync2,
   statSync as statSync4,
@@ -6473,7 +6864,7 @@ function assertContainedIn(rootDir, candidate, opts = {}) {
 }
 function isSameRealPath(a, b) {
   try {
-    return realpathSync(a) === realpathSync(b);
+    return realpathSync2(a) === realpathSync2(b);
   } catch {
     return false;
   }
@@ -6494,8 +6885,8 @@ function isContainedIn(rootDir, candidate, opts = {}) {
   let realRoot;
   let realProbe;
   try {
-    realRoot = realpathSync(root);
-    realProbe = realpathSync(probe);
+    realRoot = realpathSync2(root);
+    realProbe = realpathSync2(probe);
   } catch {
     return true;
   }
@@ -6850,7 +7241,7 @@ import { homedir as homedir10 } from "os";
 // src/memory-repo-identity.ts
 init_config();
 init_memory_db();
-import { randomUUID as randomUUID3 } from "crypto";
+import { randomUUID as randomUUID4 } from "crypto";
 var REPO_ID_META_KEY = "repo_id";
 var SHARED_PIN_META_PREFIX = "shared_pin:";
 var UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -6861,7 +7252,7 @@ function getRepoId(db) {
 function mintRepoId(db) {
   const existing = getRepoId(db);
   if (existing) return existing;
-  const id = randomUUID3();
+  const id = randomUUID4();
   setMemoryMeta(db, REPO_ID_META_KEY, id);
   return id;
 }
@@ -6944,7 +7335,7 @@ import {
 import { homedir as homedir8 } from "os";
 import { join as join10 } from "path";
 import {
-  createHash as createHash4,
+  createHash as createHash5,
   createPrivateKey,
   createPublicKey as createPublicKey2,
   generateKeyPairSync,
@@ -6952,7 +7343,7 @@ import {
 } from "crypto";
 
 // src/shared-memory-envelope.ts
-import { createHash as createHash3 } from "crypto";
+import { createHash as createHash4 } from "crypto";
 var SHARED_MEMORY_KIND = "massu.shared-memory.v1";
 var SHARED_MEMORY_SIGNATURE_PAYLOAD_KEYS = [
   "issued_at",
@@ -6980,7 +7371,7 @@ function hashSharedMemoryRecord(record) {
     title: record.title,
     type: record.type
   });
-  return createHash3("sha256").update(canonical2, "utf-8").digest("hex");
+  return createHash4("sha256").update(canonical2, "utf-8").digest("hex");
 }
 
 // src/security/local-share-signer.ts
@@ -7011,7 +7402,7 @@ function readLocalSharePublicKeyRaw(home = homedir8()) {
   return Uint8Array.from(der.subarray(SPKI_ED25519_PREFIX_LEN));
 }
 function localSharePubkeyFingerprint(home = homedir8()) {
-  return createHash4("sha256").update(Buffer.from(readLocalSharePublicKeyRaw(home))).digest("hex");
+  return createHash5("sha256").update(Buffer.from(readLocalSharePublicKeyRaw(home))).digest("hex");
 }
 function signSharedMemoryEnvelope(body, home = homedir8()) {
   ensureLocalShareKeypair(home);
@@ -7255,166 +7646,6 @@ init_config();
 import { homedir as homedir11 } from "os";
 import { join as join11, dirname as dirname14 } from "path";
 import { mkdirSync as mkdirSync12, chmodSync as chmodSync7, writeFileSync as writeFileSync9, renameSync as renameSync5, openSync as openSync4, fsyncSync as fsyncSync3, closeSync as closeSync4 } from "fs";
-
-// src/consolidation-config.ts
-init_config();
-var DEFAULT_CONSOLIDATION_CONFIG = {
-  enabled: true,
-  sessionSweepEnabled: true,
-  // llmEndpoint / llmModel deliberately UNSET: the shipped default is
-  // zero-LLM, zero-network, works offline on any machine.
-  summarizeAfterDays: 5,
-  // inside the 7-day conversation_turns prune window
-  retentionDays: 90,
-  importanceFloor: 2,
-  protectedTypes: ["decision", "cr_violation", "incident_near_miss"],
-  usageWarmupDays: 30,
-  usageDecay: 0.9,
-  reweightIntervalDays: 1,
-  promoteMinOccurrences: 3,
-  budgetMs: 3e3,
-  suggestUpgrades: true,
-  suggestIntervalDays: 30
-};
-function resolveConsolidationConfig() {
-  try {
-    const c = getConfig().memory?.consolidation;
-    if (!c) return { ...DEFAULT_CONSOLIDATION_CONFIG };
-    return { ...DEFAULT_CONSOLIDATION_CONFIG, ...c };
-  } catch {
-    return { ...DEFAULT_CONSOLIDATION_CONFIG };
-  }
-}
-
-// src/memory-llm.ts
-var LLM_API_KEY_ENV = "MASSU_MEMORY_LLM_API_KEY";
-var DEFAULT_BUDGET_MS = 2e4;
-var DEFAULT_MAX_CHARS = 900;
-var NOISE_PATTERNS = [
-  /<command-(name|message|args)>/i,
-  /<local-command-[^>]*>/i,
-  /^\s*<[a-z-]+>\s*$/i,
-  /^\s*(ok|okay|thanks|thank you|yes|no|yep|nope|sure|continue|proceed|go ahead)\s*[.!]?\s*$/i,
-  /^\s*\/[a-z-]+\s*$/i,
-  // a bare slash-command invocation
-  /system-reminder/i
-];
-function isSummarizableSignal(text) {
-  const t2 = text.trim();
-  if (t2.length < 25) return false;
-  return !NOISE_PATTERNS.some((re) => re.test(t2));
-}
-var CREDENTIAL_LABELS = ["api[_-]?key", "secret", "password", "token"];
-var LABELLED_CREDENTIAL = new RegExp(
-  `\\b[A-Za-z0-9_-]*(?:${CREDENTIAL_LABELS.join("|")})["'\\s:=]+[A-Za-z0-9_\\-/+]{16,}`,
-  "gi"
-);
-var SECRET_PATTERNS = [
-  [/\bms_live_[A-Za-z0-9_-]{6,}/g, "ms_live_[REDACTED]", "MASSU_LIVE_KEY"],
-  [/\bsk-[A-Za-z0-9_-]{16,}/g, "sk-[REDACTED]", "OPENAI_STYLE_KEY"],
-  [/\b(gh[pousr]|github_pat)_[A-Za-z0-9_]{16,}/g, "[REDACTED_TOKEN]", "GITHUB_TOKEN"],
-  [/\bsbp_[A-Za-z0-9]{16,}/g, "sbp_[REDACTED]", "SUPABASE_TOKEN"],
-  [/\bAKIA[0-9A-Z]{12,}/g, "[REDACTED_AWS_KEY]", "AWS_ACCESS_KEY"],
-  [
-    /\bey[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}/g,
-    "[REDACTED_JWT]",
-    "JWT"
-  ],
-  [LABELLED_CREDENTIAL, "[REDACTED_CREDENTIAL]", "LABELLED_CREDENTIAL"]
-];
-function redactSecrets(text) {
-  let out = text;
-  for (const [re, replacement] of SECRET_PATTERNS) out = out.replace(re, replacement);
-  return out;
-}
-function containsSecret(text) {
-  for (const [re, , name] of SECRET_PATTERNS) {
-    re.lastIndex = 0;
-    const hit = re.test(text);
-    re.lastIndex = 0;
-    if (hit) return { matched: true, patternName: name };
-  }
-  return { matched: false };
-}
-function extractiveSummary(sources, maxChars = DEFAULT_MAX_CHARS) {
-  const cleaned = sources.map((s, i) => ({ ...s, i, text: s.text.replace(/\s+/g, " ").trim() })).filter((s) => isSummarizableSignal(s.text));
-  if (cleaned.length === 0) return "";
-  const ranked = [...cleaned].sort((a, b) => b.weight - a.weight || a.i - b.i);
-  const picked = [];
-  let used = 0;
-  for (const s of ranked) {
-    const cost = s.text.length + 1;
-    if (used + cost > maxChars) continue;
-    picked.push(s);
-    used += cost;
-  }
-  if (picked.length === 0) {
-    return ranked[0].text.slice(0, maxChars);
-  }
-  picked.sort((a, b) => a.i - b.i);
-  return picked.map((s) => s.text).join(" ");
-}
-async function summarizeViaEndpoint(endpoint, model, material, budgetMs, maxChars) {
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), budgetMs);
-    const apiKey = process.env[LLM_API_KEY_ENV];
-    const headers = { "content-type": "application/json" };
-    if (apiKey) headers["authorization"] = `Bearer ${apiKey}`;
-    let resp;
-    try {
-      resp = await fetch(`${endpoint.replace(/\/+$/, "")}/v1/chat/completions`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          model,
-          // a NAME/ALIAS the user configured — never a physical model id
-          messages: [
-            {
-              role: "system",
-              content: "You distill a software engineering session into ONE durable lesson a developer will read months later. Be concrete and factual. State what broke, what was tried and rejected, and what actually worked. Invent nothing that is not in the input."
-            },
-            { role: "user", content: material }
-          ],
-          max_tokens: 400,
-          temperature: 0.2
-        }),
-        signal: controller.signal
-      });
-    } finally {
-      clearTimeout(timer);
-    }
-    if (!resp.ok) return null;
-    const data = await resp.json();
-    const text = data.choices?.[0]?.message?.content;
-    if (typeof text !== "string" || !text.trim()) return null;
-    return text.trim().slice(0, maxChars);
-  } catch {
-    return null;
-  }
-}
-async function summarizeText(sources, opts = {}) {
-  const cfg = opts.config ?? resolveConsolidationConfig();
-  const maxChars = opts.maxChars ?? DEFAULT_MAX_CHARS;
-  const budgetMs = opts.budgetMs ?? DEFAULT_BUDGET_MS;
-  const extractive = extractiveSummary(sources, maxChars);
-  if (!cfg.llmEndpoint || !cfg.llmModel || !extractive) {
-    return { text: extractive, tier: "extractive" };
-  }
-  const material = redactSecrets(
-    sources.map((s) => s.text.replace(/\s+/g, " ").trim()).filter(Boolean).join("\n")
-  );
-  const viaModel = await summarizeViaEndpoint(
-    cfg.llmEndpoint,
-    cfg.llmModel,
-    material,
-    budgetMs,
-    maxChars
-  );
-  return viaModel ? { text: viaModel, tier: "model" } : { text: extractive, tier: "extractive" };
-}
-
-// src/shared-memory-export.ts
 init_memory_db();
 var DEFAULT_EXPORT_CAPS = {
   maxRecords: 200,
@@ -7599,7 +7830,7 @@ import {
 } from "fs";
 import { homedir as homedir12 } from "os";
 import { join as join12 } from "path";
-import { createHash as createHash5 } from "crypto";
+import { createHash as createHash6 } from "crypto";
 var REPO_ID_PATH_RE = /^[0-9a-f-]{36}$/;
 var CONTENT_HASH_RE = /^[0-9a-f]{64}$/;
 function sharedRootDir(home = homedir12()) {
@@ -7613,7 +7844,7 @@ function outboxDirFor(originRepoId, home = homedir12()) {
   return assertContainedIn(sharedRootDir(home), rel, { allowNested: true });
 }
 function envelopeContentHash(env) {
-  return createHash5("sha256").update(JSON.stringify(env), "utf-8").digest("hex");
+  return createHash6("sha256").update(JSON.stringify(env), "utf-8").digest("hex");
 }
 var LocalFsTransport = class {
   constructor(home = homedir12()) {
@@ -7747,7 +7978,7 @@ function backfillQualityScores(db) {
 
 // src/prompt-analyzer.ts
 init_config();
-import { createHash as createHash6 } from "crypto";
+import { createHash as createHash7 } from "crypto";
 
 // src/security-utils.ts
 function escapeRegex(str) {
@@ -7771,7 +8002,7 @@ function categorizePrompt(promptText) {
 }
 function hashPrompt(promptText) {
   const normalized = promptText.toLowerCase().replace(/\s+/g, " ").trim();
-  return createHash6("sha256").update(normalized).digest("hex").slice(0, 16);
+  return createHash7("sha256").update(normalized).digest("hex").slice(0, 16);
 }
 function detectOutcome(followUpPrompts, assistantResponses) {
   let correctionsNeeded = 0;
@@ -7882,8 +8113,8 @@ var ALL_SOURCES = [
 ];
 function snippetOf(text, max = 160) {
   if (!text) return "";
-  const clean = text.replace(/\s+/g, " ").trim();
-  return clean.length > max ? clean.slice(0, max - 1) + "\u2026" : clean;
+  const clean2 = text.replace(/\s+/g, " ").trim();
+  return clean2.length > max ? clean2.slice(0, max - 1) + "\u2026" : clean2;
 }
 function ageDaysFrom(epochMs, nowMs) {
   const days = (nowMs - epochMs) / 864e5;
@@ -8384,7 +8615,7 @@ ${d.decision}`.trim(),
 
 // src/memory-consolidate.ts
 init_memory_db();
-import { createHash as createHash7 } from "crypto";
+import { createHash as createHash8 } from "crypto";
 import { existsSync as existsSync18, mkdirSync as mkdirSync14, writeFileSync as writeFileSync10 } from "fs";
 import { join as join13 } from "path";
 init_memory_embedder();
@@ -8559,7 +8790,7 @@ ${r2.detail ?? ""}`.trim());
     const promptText = `${representative.title}${representative.detail ? `
 ${representative.detail}` : ""}`;
     const clusterKey = cluster.map((c) => c.title.toLowerCase().replace(/\s+/g, " ").trim()).sort().join("|");
-    const promptHash = createHash7("sha256").update(clusterKey).digest("hex").slice(0, 16);
+    const promptHash = createHash8("sha256").update(clusterKey).digest("hex").slice(0, 16);
     const candidatePath = join13(candidateDir, `${promptHash}.json`);
     if (existsSync18(candidatePath)) continue;
     if (dryRun) {
@@ -9009,6 +9240,13 @@ async function runSessionEnd(db, hookInput, deadlineAt) {
       if (openLease) nackLearning(db, openLease, msg);
       recordHookFailure("session-end:cloud-sync", syncErr);
     }
+    try {
+      const replay = await uploadReplay(db, { first: session_id, deadlineAt });
+      if (replay.stopped) process.stderr.write(`[massu] session-end: replay upload stopped: ${replay.stopped}
+`);
+    } catch (replayErr) {
+      recordHookFailure("session-end:replay", replayErr);
+    }
   }
 }
 function buildRulesPayload(db, lease) {
@@ -9106,18 +9344,21 @@ async function captureConversationData(db, sessionId, transcriptPath) {
     return;
   }
   const turns = groupEntriesIntoTurns(entries);
+  const grant = readGrant(db);
+  const clean2 = grant ? redactSecrets : (s) => s;
   const insertTurns = db.transaction(() => {
     const existingMax = db.prepare(
       "SELECT MAX(turn_number) as max_turn FROM conversation_turns WHERE session_id = ?"
     ).get(sessionId);
-    let turnNumber = (existingMax.max_turn ?? 0) + 1;
+    let turnNumber = Math.max(existingMax.max_turn ?? 0, usedTurnFloor(db, sessionId)) + 1;
+    if (grant) noteCapturedTurns(db, sessionId, grant, turns.map((t2, i) => ({ turn: turnNumber + i, startedAt: t2.startedAt })));
     for (const turn of turns) {
       const toolCallSummaries = turn.toolCalls.map((tc) => ({
         name: tc.toolName,
-        input_summary: summarizeToolInput(tc.toolName, tc.input).slice(0, 200),
+        input_summary: clean2(summarizeToolInput(tc.toolName, tc.input, clean2)).slice(0, 200),
         is_error: tc.isError ?? false
       }));
-      const assistantText = turn.assistantText?.slice(0, 1e4) ?? null;
+      const assistantText = turn.assistantText === null ? null : clean2(turn.assistantText).slice(0, 1e4);
       addConversationTurn(
         db,
         sessionId,
@@ -9138,7 +9379,7 @@ async function captureConversationData(db, sessionId, transcriptPath) {
           sessionId,
           turnNumber,
           tc.toolName,
-          summarizeToolInput(tc.toolName, tc.input),
+          clean2(summarizeToolInput(tc.toolName, tc.input, clean2)),
           inputStr.length,
           outputStr.length,
           !(tc.isError ?? false),
@@ -9157,12 +9398,11 @@ function groupEntriesIntoTurns(entries) {
   const toolUseMap = /* @__PURE__ */ new Map();
   for (const entry of entries) {
     if (entry.type === "user" && entry.message && !entry.isMeta) {
-      if (currentTurn) {
-        turns.push(currentTurn);
-      }
       const text = getTextFromBlocks(entry.message.content);
       if (text.trim()) {
+        if (currentTurn) turns.push(currentTurn);
         currentTurn = {
+          startedAt: entry.timestamp,
           userPrompt: text.trim(),
           assistantText: null,
           toolCalls: []
@@ -9209,7 +9449,7 @@ function getToolResultFromBlock(block) {
   }
   return "";
 }
-function summarizeToolInput(toolName, input) {
+function summarizeToolInput(toolName, input, clean2) {
   switch (toolName) {
     case "Read":
       return `Read ${input.file_path ?? ""}`;
@@ -9218,19 +9458,19 @@ function summarizeToolInput(toolName, input) {
     case "Edit":
       return `Edit ${input.file_path ?? ""}`;
     case "Bash":
-      return `$ ${(input.command ?? "").slice(0, 200)}`;
+      return `$ ${clean2(String(input.command ?? "")).slice(0, 200)}`;
     case "Grep":
       return `Grep "${input.pattern ?? ""}" in ${input.path ?? "."}`;
     case "Glob":
       return `Glob "${input.pattern ?? ""}" in ${input.path ?? "."}`;
     case "Task":
-      return `Task: ${(input.description ?? "").slice(0, 100)}`;
+      return `Task: ${clean2(String(input.description ?? "")).slice(0, 100)}`;
     case "WebFetch":
       return `Fetch ${input.url ?? ""}`;
     case "WebSearch":
       return `Search "${input.query ?? ""}"`;
     default:
-      return `${toolName}: ${JSON.stringify(input).slice(0, 200)}`;
+      return `${toolName}: ${clean2(JSON.stringify(input, (_k, v) => typeof v === "string" ? clean2(v) : v)).slice(0, 200)}`;
   }
 }
 function extractFilesFromToolCall(toolName, input) {

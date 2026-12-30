@@ -9,6 +9,8 @@
 // ============================================================
 
 import { uploadHistory } from '../cloud-history.ts';
+import { noteCapturedTurns, readGrant, uploadReplay, usedTurnFloor } from '../cloud-replay.ts';
+import { redactSecrets } from '../memory-llm.ts';
 import { getMemoryDb, markUnsent, endSession, addSummary, createSession, addConversationTurn, addToolCallDetail, getLastProcessedLine, setLastProcessedLine, getRecurrenceCountForPromptHash, embedMissingObservations, getMemoryMeta, setMemoryMeta, tryAcquireMetaLease, releaseMetaLease } from '../memory-db.ts';
 // Layer 2: learned rules are delivered under a lease/ack contract — a promoted
 // rule is deleted ONLY when the server confirms it. See rule-delivery.ts.
@@ -423,6 +425,15 @@ async function runSessionEnd(
         if (openLease) nackLearning(db, openLease, msg);
         recordHookFailure('session-end:cloud-sync', syncErr);
       }
+
+      // 8. Session Replay, only where `massu replay on` was run. Last and on its own, so it
+      // can neither delay nor change anything above.
+      try {
+        const replay = await uploadReplay(db, { first: session_id, deadlineAt });
+        if (replay.stopped) process.stderr.write(`[massu] session-end: replay upload stopped: ${replay.stopped}\n`);
+      } catch (replayErr) {
+        recordHookFailure('session-end:replay', replayErr);
+      }
     }
 }
 
@@ -607,23 +618,29 @@ async function captureConversationData(
   // Group entries into turns (user prompt -> assistant response(s) with tool calls)
   const turns = groupEntriesIntoTurns(entries);
 
+  // With Session Replay on, secrets come out before any text is cut to size here: half a
+  // secret matches no pattern, and the upload reads these stored texts.
+  const grant = readGrant(db);
+  const clean = grant ? redactSecrets : (s: string) => s;
+
   // Use a transaction for batch insert (P4-002: performance safeguard)
   const insertTurns = db.transaction(() => {
     // Determine starting turn number (continue from existing turns)
     const existingMax = db.prepare(
       'SELECT MAX(turn_number) as max_turn FROM conversation_turns WHERE session_id = ?'
     ).get(sessionId) as { max_turn: number | null };
-    let turnNumber = (existingMax.max_turn ?? 0) + 1;
+    let turnNumber = Math.max(existingMax.max_turn ?? 0, usedTurnFloor(db, sessionId)) + 1;
+    if (grant) noteCapturedTurns(db, sessionId, grant, turns.map((t, i) => ({ turn: turnNumber + i, startedAt: t.startedAt })));
 
     for (const turn of turns) {
       const toolCallSummaries = turn.toolCalls.map(tc => ({
         name: tc.toolName,
-        input_summary: summarizeToolInput(tc.toolName, tc.input).slice(0, 200),
+        input_summary: clean(summarizeToolInput(tc.toolName, tc.input, clean)).slice(0, 200),
         is_error: tc.isError ?? false,
       }));
 
       // P4-001: assistant_response capped at 10000 chars
-      const assistantText = turn.assistantText?.slice(0, 10000) ?? null;
+      const assistantText = turn.assistantText === null ? null : clean(turn.assistantText).slice(0, 10000);
 
       addConversationTurn(
         db, sessionId, turnNumber,
@@ -644,7 +661,7 @@ async function captureConversationData(
         addToolCallDetail(
           db, sessionId, turnNumber,
           tc.toolName,
-          summarizeToolInput(tc.toolName, tc.input),
+          clean(summarizeToolInput(tc.toolName, tc.input, clean)),
           inputStr.length,
           outputStr.length,
           !(tc.isError ?? false),
@@ -663,6 +680,7 @@ async function captureConversationData(
 }
 
 interface ConversationTurn {
+  startedAt?: string;
   userPrompt: string;
   assistantText: string | null;
   toolCalls: Array<{
@@ -686,13 +704,13 @@ function groupEntriesIntoTurns(entries: TranscriptEntry[]): ConversationTurn[] {
 
   for (const entry of entries) {
     if (entry.type === 'user' && entry.message && !entry.isMeta) {
-      // Start a new turn
-      if (currentTurn) {
-        turns.push(currentTurn);
-      }
+      // A tool result also arrives as a user entry, with no text: it belongs to the turn it
+      // is in. Pushing the turn there stored it once more for every tool result.
       const text = getTextFromBlocks(entry.message.content);
       if (text.trim()) {
+        if (currentTurn) turns.push(currentTurn);
         currentTurn = {
+          startedAt: entry.timestamp,
           userPrompt: text.trim(),
           assistantText: null,
           toolCalls: [],
@@ -759,7 +777,7 @@ function getToolResultFromBlock(block: TranscriptContentBlock): string {
 /**
  * Create a concise summary of tool input for the tool_input_summary column.
  */
-function summarizeToolInput(toolName: string, input: Record<string, unknown>): string {
+function summarizeToolInput(toolName: string, input: Record<string, unknown>, clean: (s: string) => string): string {
   switch (toolName) {
     case 'Read':
       return `Read ${input.file_path ?? ''}`;
@@ -768,19 +786,19 @@ function summarizeToolInput(toolName: string, input: Record<string, unknown>): s
     case 'Edit':
       return `Edit ${input.file_path ?? ''}`;
     case 'Bash':
-      return `$ ${(input.command as string ?? '').slice(0, 200)}`;
+      return `$ ${clean(String(input.command ?? '')).slice(0, 200)}`;
     case 'Grep':
       return `Grep "${input.pattern ?? ''}" in ${input.path ?? '.'}`;
     case 'Glob':
       return `Glob "${input.pattern ?? ''}" in ${input.path ?? '.'}`;
     case 'Task':
-      return `Task: ${(input.description as string ?? '').slice(0, 100)}`;
+      return `Task: ${clean(String(input.description ?? '')).slice(0, 100)}`;
     case 'WebFetch':
       return `Fetch ${input.url ?? ''}`;
     case 'WebSearch':
       return `Search "${input.query ?? ''}"`;
     default:
-      return `${toolName}: ${JSON.stringify(input).slice(0, 200)}`;
+      return `${toolName}: ${clean(JSON.stringify(input, (_k, v) => (typeof v === 'string' ? clean(v) : v))).slice(0, 200)}`;
   }
 }
 

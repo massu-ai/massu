@@ -6086,7 +6086,7 @@ var init_memory_llm = __esm({
     init_consolidation_config();
     CREDENTIAL_LABELS = ["api[_-]?key", "secret", "password", "token"];
     LABELLED_CREDENTIAL = new RegExp(
-      `\\b[A-Za-z0-9_-]*(?:${CREDENTIAL_LABELS.join("|")})["'\\s:=]+[A-Za-z0-9_\\-/+]{16,}`,
+      `[A-Za-z0-9_-]{0,64}(?:${CREDENTIAL_LABELS.join("|")})["'\\s:=]+[A-Za-z0-9_\\-/+]{16,}`,
       "gi"
     );
     SECRET_PATTERNS = [

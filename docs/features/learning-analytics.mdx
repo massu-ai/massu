@@ -18,7 +18,7 @@ Without a funnel view, auto-learning is a black box:
 - A promoted rule that keeps getting bypassed looks identical to one that works — until the bug recurs
 - There is no signal for "this rule is noise, dismiss it" versus "this rule is load-bearing, keep it"
 
-The dashboard makes the whole lifecycle observable, using only metadata — rule bodies and prompt text never leave your machine.
+The dashboard makes the whole lifecycle observable, using only metadata: its events carry no rule text and no prompt text. Cloud sync sends other data separately, including the text of the rules you approve; see [What Gets Synced](/docs/guides/cloud-setup#what-gets-synced).
 
 ## The Promotion Funnel
 
@@ -45,7 +45,7 @@ This is the same recurrence signal the framework already tracks locally; the das
 
 ## Privacy
 
-The funnel is built from **metadata-only events** — the stage transition, a score, a destination category. The correction prompt, the rule body, and any free-text reason are never transmitted. Events are captured only on Team seats and are scoped to your organization.
+The funnel is built from **metadata-only events** — the stage transition, a score, a destination category. These events do not contain the correction prompt, the rule body or any free-text reason. Events are captured only on Team seats and are scoped to your organization.
 
 ## How To Use It
 

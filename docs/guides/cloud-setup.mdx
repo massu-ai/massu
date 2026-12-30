@@ -68,12 +68,15 @@ npx massu doctor
 
 | Data Type | Synced? | Notes |
 |-----------|---------|-------|
-| Quality scores | Yes | Aggregated per session |
-| Observations | Yes | Memory entries |
-| Audit trail | Yes | Compliance-ready |
-| Session summaries | Yes | For dashboard analytics |
-| Source code | **Never** | Code stays local |
-| Credentials | **Never** | Keys stay local |
+| Session records | Yes | Project name, times, turns, tokens, cost and the names of the tools used |
+| Session summaries | Yes | Up to the first 500 characters of your first message |
+| Observations | Yes | Notes about each session. They can include commands and commit messages |
+| Approved rules | On Team plans and up | The rule's text, shared with your organization |
+| Conversations | Only with Session Replay | Off until you run `massu replay on` |
+| Source files | No | Massu does not upload your files. Code inside a message, note or command is uploaded with it |
+| Credentials | Filtered, not guaranteed | Your Massu API key is sent to sign you in. Summaries, notes and rules that match known secret patterns are left out; others can get through |
+
+Every member of your organization can read the session records, summaries and observations.
 
 ## Step 5: Explore the Dashboard
 
